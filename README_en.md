@@ -18,6 +18,7 @@ High-performance proxy load balancer written in Rust. Supports SOCKS5, Shadowsoc
 
 ### Routing & Load Balancing
 - **Hierarchical Routing:** Bind specific inbounds to nested backend groups; groups can reference each other. Group members can be explicitly listed or dynamically mapped via **Regex pattern matching**.
+- **Chained Proxies (`via`):** Any TCP outbound backend (`socks5`, `shadowsocks`, `anytls`) can set `via` to dial through another **standalone backend** or **backend group** (supporting multi-hop chains `A -> B -> C`). Includes startup/reload cycle detection across the combined backend + group graph, health-aware scheduling/failover on intermediate hops, and full **connection pool pre-warming** across the chained tunnel.
 - **Routing Strategies:**
   - `failover` — Uses the first healthy backend in configured order.
   - `urltest` — Routes to the backend with the lowest health-check latency.
@@ -167,6 +168,12 @@ backends:
     password: "backendpassword"
     method: "chacha20-ietf-poly1305"
     pool_size: 15
+  # Chained proxy (`via`): dial exit node through a standalone backend or backend group (supports multi-hop and connection pooling)
+  - name: "socks-jp-exit"
+    type: "socks5"
+    address: "99.88.77.66:1080"
+    via: "asia-group"
+    pool_size: 5
 
 groups:
   # Sub-groups

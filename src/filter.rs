@@ -527,7 +527,12 @@ mod imp {
                     }
                     _ => {
                         return Ok(crate::outbound::ss_connect_fresh(
-                            &info, ss_cfg, ss_ctx, target, timeout,
+                            &info,
+                            ss_cfg,
+                            ss_ctx,
+                            target,
+                            timeout,
+                            Some(pool),
                         )
                         .await?);
                     }
@@ -541,13 +546,23 @@ mod imp {
                     }) => match crate::outbound::socks5h_connect_target(pooled, target).await {
                         Ok(s) => return Ok(s),
                         Err(_) => {
-                            return Ok(
-                                crate::outbound::socks5h_connect(&info, target, timeout).await?
-                            );
+                            return Ok(crate::outbound::socks5h_connect(
+                                &info,
+                                target,
+                                timeout,
+                                Some(pool),
+                            )
+                            .await?);
                         }
                     },
                     _ => {
-                        return Ok(crate::outbound::socks5h_connect(&info, target, timeout).await?);
+                        return Ok(crate::outbound::socks5h_connect(
+                            &info,
+                            target,
+                            timeout,
+                            Some(pool),
+                        )
+                        .await?);
                     }
                 }
             }

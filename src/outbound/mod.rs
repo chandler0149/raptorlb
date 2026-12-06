@@ -395,54 +395,95 @@ pub async fn tcp_connect_raw<A: tokio::net::ToSocketAddrs>(
     }))
 }
 
-/// Establish an outbound connection (TCP or Unix Domain Socket) to a backend endpoint.
+/// Establish an outbound connection (TCP, Unix Domain Socket, or chained via backend/group) to a backend endpoint.
 pub async fn connect_endpoint(
     info: &crate::backend::BackendInfo,
     timeout: std::time::Duration,
+    pool: Option<&crate::backend::BackendPool>,
 ) -> io::Result<BackendStream> {
     let bind_interface = info.bind_interface.as_deref();
-    let stream = match &info.endpoint {
-        crate::backend::BackendEndpoint::Tcp {
-            host,
-            port,
-            resolved_addr,
-        } => {
-            let tcp = if let Some(sa) = resolved_addr {
-                tcp_connect_socket_addr(
-                    *sa,
-                    bind_interface,
-                    timeout,
-                    info.tcp_congestion.as_deref(),
-                )
-                .await?
-            } else {
-                tcp_connect_raw(
-                    (host.as_str(), *port),
-                    bind_interface,
-                    timeout,
-                    info.tcp_congestion.as_deref(),
-                )
-                .await?
-            };
-            tcp.set_nodelay(true)?;
-            BackendStream::tcp(tcp)
-        }
-        crate::backend::BackendEndpoint::Unix { path } => {
-            let unix = tokio::time::timeout(timeout, UnixStream::connect(path))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("UDS connect timeout to {}", path),
-                    )
-                })??;
-            BackendStream::unix(unix)
-        }
-        crate::backend::BackendEndpoint::Direct => {
-            return Err(io::Error::new(
+    let stream = if let Some(ref via_name) = info.via {
+        let pool = pool.ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Direct backend has no endpoint address",
-            ));
+                format!(
+                    "backend '{}' requires BackendPool to dial via '{}'",
+                    info.name, via_name
+                ),
+            )
+        })?;
+        let route_idx = info
+            .via_route_idx
+            .or_else(|| pool.get_route_index(via_name))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("via target '{}' not found for backend '{}'", via_name, info.name),
+                )
+            })?;
+        let next_target = info.endpoint.to_target_addr()?;
+        tracing::debug!(
+            backend = %info.name,
+            via = %via_name,
+            next_target = %next_target,
+            "dialing backend via chained proxy"
+        );
+        let (stream, _via_traffic) = tokio::time::timeout(
+            timeout,
+            Box::pin(crate::router::route_and_connect(
+                pool,
+                &next_target,
+                Some(route_idx),
+            )),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "via connection timed out"))?
+        .map_err(|e| io::Error::other(format!("via '{}' failed: {}", via_name, e)))?;
+        stream
+    } else {
+        match &info.endpoint {
+            crate::backend::BackendEndpoint::Tcp {
+                host,
+                port,
+                resolved_addr,
+            } => {
+                let tcp = if let Some(sa) = resolved_addr {
+                    tcp_connect_socket_addr(
+                        *sa,
+                        bind_interface,
+                        timeout,
+                        info.tcp_congestion.as_deref(),
+                    )
+                    .await?
+                } else {
+                    tcp_connect_raw(
+                        (host.as_str(), *port),
+                        bind_interface,
+                        timeout,
+                        info.tcp_congestion.as_deref(),
+                    )
+                    .await?
+                };
+                tcp.set_nodelay(true)?;
+                BackendStream::tcp(tcp)
+            }
+            crate::backend::BackendEndpoint::Unix { path } => {
+                let unix = tokio::time::timeout(timeout, UnixStream::connect(path))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("UDS connect timeout to {}", path),
+                        )
+                    })??;
+                BackendStream::unix(unix)
+            }
+            crate::backend::BackendEndpoint::Direct => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Direct backend has no endpoint address",
+                ));
+            }
         }
     };
 

@@ -199,6 +199,16 @@ backends:
       server_name: "anytls-server.example.com"
       insecure: false
 
+  # Chained proxy (`via`): can reference a standalone backend OR a backend group.
+  # Traffic goes Client -> region-us -> chained-exit-1 -> Target (pre-warmed in pool).
+  - type: socks5
+    address: "exit-node.example.com:1080"
+    name: "chained-exit-1"
+    username: "exit-user"
+    password: "exit-pass"
+    via: "region-us"              # ◀ Dial through backend or group (e.g. "us-east-1" or "region-us")
+    pool_size: 5
+
 
 # Backend groups
 # Strategy options:

@@ -11,7 +11,10 @@ use crate::outbound::TargetAddr;
 use std::sync::Arc;
 
 /// Establishes a fresh underlying TCP+TLS session, adds it to the manager, and opens a stream.
-pub async fn anytls_connect_fresh(info: &BackendInfo) -> std::io::Result<BackendStream> {
+pub async fn anytls_connect_fresh(
+    info: &BackendInfo,
+    pool: Option<&crate::backend::BackendPool>,
+) -> std::io::Result<BackendStream> {
     let manager = info.anytls_manager.as_ref().unwrap();
 
     // Fast path: reuse existing session
@@ -20,46 +23,88 @@ pub async fn anytls_connect_fresh(info: &BackendInfo) -> std::io::Result<Backend
         return Ok(BackendStream::anytls(stream));
     }
 
-    // Slow path: establish new TCP+TLS connection
-    let tcp = match &info.endpoint {
-        crate::backend::BackendEndpoint::Tcp {
-            host,
-            port,
-            resolved_addr,
-        } => {
-            if let Some(sa) = resolved_addr {
-                crate::outbound::tcp_connect_socket_addr(
-                    *sa,
-                    info.bind_interface.as_deref(),
-                    std::time::Duration::from_secs(10),
-                    info.tcp_congestion.as_deref(),
+    // Slow path: establish new TCP+TLS connection (directly or via chained proxy)
+    let stream = if let Some(ref via_name) = info.via {
+        let pool = pool.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "backend '{}' requires BackendPool to dial via '{}'",
+                    info.name, via_name
+                ),
+            )
+        })?;
+        let route_idx = info
+            .via_route_idx
+            .or_else(|| pool.get_route_index(via_name))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("via target '{}' not found for backend '{}'", via_name, info.name),
                 )
-                .await?
-            } else {
-                crate::outbound::tcp_connect_raw(
-                    (host.as_str(), *port),
-                    info.bind_interface.as_deref(),
-                    std::time::Duration::from_secs(10),
-                    info.tcp_congestion.as_deref(),
-                )
-                .await?
+            })?;
+        let next_target = info.endpoint.to_target_addr()?;
+        tracing::debug!(
+            backend = %info.name,
+            via = %via_name,
+            next_target = %next_target,
+            "dialing AnyTLS backend via chained proxy"
+        );
+        let (stream, _via_traffic) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Box::pin(crate::router::route_and_connect(
+                pool,
+                &next_target,
+                Some(route_idx),
+            )),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "via connection timed out")
+        })?
+        .map_err(|e| std::io::Error::other(format!("via '{}' failed: {}", via_name, e)))?;
+        stream
+    } else {
+        let tcp = match &info.endpoint {
+            crate::backend::BackendEndpoint::Tcp {
+                host,
+                port,
+                resolved_addr,
+            } => {
+                if let Some(sa) = resolved_addr {
+                    crate::outbound::tcp_connect_socket_addr(
+                        *sa,
+                        info.bind_interface.as_deref(),
+                        std::time::Duration::from_secs(10),
+                        info.tcp_congestion.as_deref(),
+                    )
+                    .await?
+                } else {
+                    crate::outbound::tcp_connect_raw(
+                        (host.as_str(), *port),
+                        info.bind_interface.as_deref(),
+                        std::time::Duration::from_secs(10),
+                        info.tcp_congestion.as_deref(),
+                    )
+                    .await?
+                }
             }
-        }
-        crate::backend::BackendEndpoint::Unix { .. } => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "AnyTLS requires TCP",
-            ));
-        }
-        crate::backend::BackendEndpoint::Direct => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "AnyTLS requires an endpoint",
-            ));
-        }
+            crate::backend::BackendEndpoint::Unix { .. } => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "AnyTLS requires TCP",
+                ));
+            }
+            crate::backend::BackendEndpoint::Direct => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "AnyTLS requires an endpoint",
+                ));
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        BackendStream::tcp(tcp)
     };
-    let _ = tcp.set_nodelay(true);
-    let stream = BackendStream::tcp(tcp);
     let tls_connector = info.tls_connector.as_ref().unwrap();
     let domain_pki = match &info.tls_server_name {
         Some(sni) => sni.clone(),

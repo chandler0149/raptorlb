@@ -139,7 +139,9 @@ async fn check_single_backend(
         // Probe with a fresh connection so health checks verify end-to-end
         // reachability without stealing pre-warmed connections or polluting
         // data-plane pool_hits / pool_misses / pool_stale counters.
-        let stream = info.connect_target_fresh(&target.addr, timeout).await?;
+        let stream = info
+            .connect_target_fresh(&target.addr, timeout, Some(&pool))
+            .await?;
         let handshake_latency = start.elapsed();
 
         let res = if let Some(config) = tls_config.clone() {

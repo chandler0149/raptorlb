@@ -36,6 +36,27 @@ impl BackendEndpoint {
             BackendEndpoint::Direct => "direct".to_string(),
         }
     }
+
+    /// Convert a TCP backend endpoint into a [`TargetAddr`] for dialing through a trampoline proxy.
+    pub fn to_target_addr(&self) -> std::io::Result<crate::outbound::TargetAddr> {
+        match self {
+            BackendEndpoint::Tcp {
+                host,
+                port,
+                resolved_addr,
+            } => {
+                if let Some(sa) = resolved_addr {
+                    Ok(crate::outbound::TargetAddr::Ip(*sa))
+                } else {
+                    Ok(crate::outbound::TargetAddr::Domain(host.clone(), *port))
+                }
+            }
+            BackendEndpoint::Unix { .. } | BackendEndpoint::Direct => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "trampoline only supports TCP backend endpoints",
+            )),
+        }
+    }
 }
 
 /// Parsed backend information.
@@ -63,6 +84,10 @@ pub struct BackendInfo {
     pub anytls_manager: Option<Arc<crate::outbound::anytls::AnytlsManager>>,
     pub tcp_congestion: Option<String>,
     pub hooks: Vec<String>,
+    /// Configured `via` (chained proxy) target name (backend name or group name), if any.
+    pub via: Option<String>,
+    /// Pre-resolved route index in `BackendPool::route_caches` for lock-free dialing through `via`.
+    pub via_route_idx: Option<usize>,
 }
 
 impl std::fmt::Debug for BackendInfo {
@@ -253,6 +278,8 @@ impl BackendInfo {
             anytls_manager,
             tcp_congestion: cfg.tcp.as_ref().and_then(|t| t.congestion.clone()),
             hooks: cfg.hooks.clone(),
+            via: cfg.via.clone(),
+            via_route_idx: None,
         })
     }
 
@@ -300,18 +327,19 @@ impl BackendInfo {
         &self,
         target: &crate::outbound::TargetAddr,
         timeout: std::time::Duration,
+        pool: Option<&crate::backend::BackendPool>,
     ) -> std::io::Result<crate::outbound::BackendStream> {
         if self.is_direct() {
             crate::outbound::direct_connect(target, timeout, self.bind_interface.as_deref()).await
         } else if self.is_shadowsocks() {
             let ss_cfg = self.ss_config.as_ref().unwrap();
             let ss_ctx = self.ss_context.as_ref().unwrap().clone();
-            crate::outbound::ss_connect_fresh(self, ss_cfg, ss_ctx, target, timeout).await
+            crate::outbound::ss_connect_fresh(self, ss_cfg, ss_ctx, target, timeout, pool).await
         } else if self.is_anytls() {
-            let s = crate::outbound::anytls::anytls_connect_fresh(self).await?;
+            let s = crate::outbound::anytls::anytls_connect_fresh(self, pool).await?;
             crate::outbound::anytls::anytls_connect_target(s, target).await
         } else {
-            crate::outbound::socks5h_connect(self, target, timeout).await
+            crate::outbound::socks5h_connect(self, target, timeout, pool).await
         }
     }
 }

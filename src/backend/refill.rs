@@ -41,13 +41,16 @@ pub(super) fn drain_pool(rx: &flume::Receiver<BackendStream>) {
 
 /// Allocate and pre-authenticate a single pooled backend connection.
 #[inline]
-async fn allocate_backend_resource(info: &BackendInfo) -> std::io::Result<BackendStream> {
+async fn allocate_backend_resource(
+    info: &BackendInfo,
+    pool: &BackendPool,
+) -> std::io::Result<BackendStream> {
     let start = std::time::Instant::now();
 
     let connect = if info.is_anytls() {
-        crate::outbound::anytls::anytls_connect_fresh(info).await
+        crate::outbound::anytls::anytls_connect_fresh(info, Some(pool)).await
     } else {
-        crate::outbound::connect_endpoint(info, Duration::from_secs(10)).await
+        crate::outbound::connect_endpoint(info, Duration::from_secs(10), Some(pool)).await
     };
 
     let mut stream = match connect {
@@ -78,8 +81,9 @@ pub(super) async fn refill_pool_task(
     rx: flume::Receiver<BackendStream>,
     cancel: CancellationToken,
     mut rt_chg_signal: tokio::sync::watch::Receiver<u64>,
+    pool: BackendPool,
 ) {
-    if info.is_direct() {
+    if info.is_direct() || info.pool_size == 0 {
         return;
     }
 
@@ -108,8 +112,9 @@ pub(super) async fn refill_pool_task(
 
         while join_set.len() < target {
             let info = info.clone();
+            let pool = pool.clone();
             join_set.spawn(async move {
-                let res = allocate_backend_resource(&info).await;
+                let res = allocate_backend_resource(&info, &pool).await;
                 if res.is_err() {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }

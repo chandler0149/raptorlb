@@ -33,6 +33,8 @@ pub struct BackendStatusView {
     pub pool_stale: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// Serializable tree node representing routing topology.
@@ -83,6 +85,7 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
             pool_stale: e.traffic.pool_stale.load(Ordering::Relaxed),
             handshake_latency_ms,
             group: group_name,
+            via: e.info.via.clone(),
         });
     }
     views

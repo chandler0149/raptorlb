@@ -187,14 +187,16 @@ pub async fn route_and_connect(
                     // try_fresh remains true
                 }
             }
-        } else if !info.is_direct() {
+        } else if !info.is_direct() && info.pool_size > 0 {
             if let Some(ref tc) = traffic {
                 tc.pool_misses.fetch_add(1, Ordering::Relaxed);
             }
         }
 
         if try_fresh {
-            conn_res = info.connect_target_fresh(target, backend_timeout).await;
+            conn_res = info
+                .connect_target_fresh(target, backend_timeout, Some(pool))
+                .await;
         }
 
         match conn_res {
@@ -214,7 +216,9 @@ pub async fn route_and_connect(
     // Second pass: try unhealthy backends as last resort.
     if backend_stream.is_none() {
         for (index, _, info) in unhealthy {
-            let result = info.connect_target_fresh(target, backend_timeout).await;
+            let result = info
+                .connect_target_fresh(target, backend_timeout, Some(pool))
+                .await;
 
             if let Ok(stream) = result {
                 tracing::debug!(backend = %info.name, target = %target, "connected through unhealthy backend (fallback)");
@@ -292,7 +296,9 @@ pub async fn route_and_connect_udp(
             }
         } else {
             // SOCKS5
-            if let Ok(tcp_stream) = crate::outbound::connect_endpoint(info, backend_timeout).await {
+            if let Ok(tcp_stream) =
+                crate::outbound::connect_endpoint(info, backend_timeout, Some(pool)).await
+            {
                 if let Ok(tcp_stream) =
                     crate::outbound::socks5::socks5h_authenticate(tcp_stream, info).await
                 {
