@@ -565,6 +565,7 @@ async fn run_frpc_session(
                         let proxy_map_clone = proxy_map.clone();
                         let pool_clone = pool.clone();
                         let counters_clone = counters.clone();
+                        let work_cancel = session_cancel.clone();
 
                         let work_fut = async move {
                             if let Err(e) = handle_work_connection(
@@ -575,6 +576,7 @@ async fn run_frpc_session(
                                 proxy_map_clone,
                                 pool_clone,
                                 counters_clone,
+                                work_cancel,
                             )
                             .await
                             {
@@ -621,6 +623,7 @@ async fn handle_work_connection(
     proxy_map: Arc<FxHashMap<String, ForwardedProxyEntry>>,
     pool: BackendPool,
     counters: Arc<FrpcRuntimeCounters>,
+    session_cancel: CancellationToken,
 ) -> Result<()> {
     let mut work_stream = conn_pool.acquire().await?;
 
@@ -631,12 +634,22 @@ async fn handle_work_connection(
         privilege_key,
         timestamp: ts,
     };
-    let (msg_type, payload) = tokio::time::timeout(Duration::from_secs(15), async {
-        write_frp_msg(&mut work_stream, MSG_TYPE_NEW_WORK_CONN, &new_work_msg).await?;
-        read_frp_raw_msg(&mut work_stream).await
-    })
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        write_frp_msg(&mut work_stream, MSG_TYPE_NEW_WORK_CONN, &new_work_msg),
+    )
     .await
-    .map_err(|_| anyhow::anyhow!("frpc work connection handshake timed out"))??;
+    .map_err(|_| anyhow::anyhow!("frpc NewWorkConn write timed out"))??;
+
+    // Wait for StartWorkConn from frps.
+    // IMPORTANT: Do NOT apply a short timeout here — frps intentionally parks work
+    // connections in its server-side pool indefinitely until an external user connects
+    // to a forwarded port. Instead, exit promptly if the parent FRPC session closes.
+    let (msg_type, payload) = tokio::select! {
+        biased;
+        _ = session_cancel.cancelled() => return Ok(()),
+        res = read_frp_raw_msg(&mut work_stream) => res?,
+    };
     if msg_type != MSG_TYPE_START_WORK_CONN {
         anyhow::bail!(
             "expected StartWorkConn ('s') on work connection, got 0x{:02x}",
