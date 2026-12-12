@@ -253,9 +253,9 @@ where
     }
 
     // Try backends in order with fallback.
-    let (backend_stream, chosen_traffic) =
+    let (backend_stream, chosen_traffic, backend_name) =
         match crate::router::route_and_connect(&pool, &target, route_idx).await {
-            Ok((s, t)) => (s, t),
+            Ok((s, t, n)) => (s, t, n),
             Err(e) => {
                 tracing::warn!(
                     client = %client_id,
@@ -271,6 +271,7 @@ where
         ss_stream,
         backend_stream,
         chosen_traffic,
+        backend_name,
         Some(stats),
         client_id,
         &target,

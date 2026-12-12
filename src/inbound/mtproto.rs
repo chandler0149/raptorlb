@@ -218,16 +218,17 @@ where
         let mut handshake = [0u8; HANDSHAKE_LEN];
         handshake.copy_from_slice(&handshake_bytes);
 
-        let (backend_stream, chosen_traffic, target_addr, validation) = connect_and_proxy(
-            &handshake,
-            secret,
-            pool.clone(),
-            stats.clone(),
-            local_filter_manager.clone(),
-            true,
-            route_idx,
-        )
-        .await?;
+        let (backend_stream, chosen_traffic, backend_name, target_addr, validation) =
+            connect_and_proxy(
+                &handshake,
+                secret,
+                pool.clone(),
+                stats.clone(),
+                local_filter_manager.clone(),
+                true,
+                route_idx,
+            )
+            .await?;
 
         let client_combined = CombinedStream::new(
             CryptoReader::new(fake_tls_reader, validation.decryptor),
@@ -238,6 +239,7 @@ where
             client_combined,
             backend_stream,
             chosen_traffic,
+            backend_name,
             Some(stats),
             client_id,
             &target_addr,
@@ -263,16 +265,17 @@ where
         let mut handshake = [0u8; HANDSHAKE_LEN];
         handshake.copy_from_slice(&peek_buf[..HANDSHAKE_LEN]);
 
-        let (backend_stream, chosen_traffic, target_addr, validation) = connect_and_proxy(
-            &handshake,
-            secret,
-            pool.clone(),
-            stats.clone(),
-            local_filter_manager.clone(),
-            false,
-            route_idx,
-        )
-        .await?;
+        let (backend_stream, chosen_traffic, backend_name, target_addr, validation) =
+            connect_and_proxy(
+                &handshake,
+                secret,
+                pool.clone(),
+                stats.clone(),
+                local_filter_manager.clone(),
+                false,
+                route_idx,
+            )
+            .await?;
 
         let peek_stream = PeekStream::new(stream, peek_buf[HANDSHAKE_LEN..peek_len].to_vec());
         let (read_half, write_half) = tokio::io::split(peek_stream);
@@ -285,6 +288,7 @@ where
             client_combined,
             backend_stream,
             chosen_traffic,
+            backend_name,
             Some(stats),
             client_id,
             &target_addr,
@@ -306,6 +310,7 @@ async fn connect_and_proxy(
 ) -> anyhow::Result<(
     crate::outbound::BackendStream,
     std::sync::Arc<crate::backend::TrafficCounters>,
+    Arc<str>,
     TargetAddr,
     mtproto_server::handshake::MtprotoCandidateValidation,
 )> {
@@ -359,7 +364,7 @@ async fn connect_and_proxy(
         anyhow::bail!("MTProto connection blocked by filter");
     }
 
-    let (mut backend_stream, chosen_traffic) =
+    let (mut backend_stream, chosen_traffic, backend_name) =
         crate::router::route_and_connect(&pool, &target_addr, route_idx).await?;
 
     let (nonce, tg_encryptor, tg_decryptor) = generate_and_encrypt_tg_nonce(
@@ -377,7 +382,13 @@ async fn connect_and_proxy(
     let wrapped_backend =
         crate::outbound::BackendStream::boxed(Box::pin(CombinedStream::new(tg_reader, tg_writer)));
 
-    Ok((wrapped_backend, chosen_traffic, target_addr, validation))
+    Ok((
+        wrapped_backend,
+        chosen_traffic,
+        backend_name,
+        target_addr,
+        validation,
+    ))
 }
 
 fn generate_and_encrypt_tg_nonce(

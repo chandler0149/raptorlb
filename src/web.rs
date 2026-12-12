@@ -187,6 +187,9 @@ pub fn create_router(pool: BackendPool) -> Router {
     Router::new()
         .route("/api", get(api_info))
         .route("/api/status", get(api_status))
+        .route("/api/connections", get(api_list_connections))
+        .route("/api/connections/{id}/kill", post(api_kill_connection))
+        .route("/api/connections/kill_all", post(api_kill_all_connections))
         .route("/api/backends/{name}/enable", post(api_enable_backend))
         .route("/api/backends/{name}/disable", post(api_disable_backend))
         .route("/api/groups/{name}/enable", post(api_enable_group))
@@ -234,6 +237,43 @@ async fn api_info() -> impl IntoResponse {
         "name": "RaptorLB API",
         "version": concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH"))
     }))
+}
+
+/// GET /api/connections
+async fn api_list_connections(State(pool): State<BackendPool>) -> impl IntoResponse {
+    let connections = pool.conn_manager.list();
+    let total = connections.len();
+    Json(serde_json::json!({
+        "total": total,
+        "connections": connections,
+    }))
+}
+
+/// POST /api/connections/:id/kill
+async fn api_kill_connection(
+    State(pool): State<BackendPool>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> impl IntoResponse {
+    if pool.conn_manager.kill(id) {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "killed": true, "id": id })),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "killed": false, "error": "connection not found", "id": id })),
+        )
+    }
+}
+
+/// POST /api/connections/kill_all
+async fn api_kill_all_connections(State(pool): State<BackendPool>) -> impl IntoResponse {
+    let killed = pool.conn_manager.kill_all();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "killed": killed })),
+    )
 }
 
 /// POST /api/backends/:name/enable

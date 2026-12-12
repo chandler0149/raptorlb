@@ -150,9 +150,9 @@ where
     tracing::debug!(client = %client_id, method = %method, target = %target, "HTTP CONNECT request" );
 
     // Try backends in order with fallback.
-    let (mut backend_stream, chosen_traffic) =
+    let (mut backend_stream, chosen_traffic, backend_name) =
         match crate::router::route_and_connect(&pool, &target, route_idx).await {
-            Ok((s, t)) => (s, t),
+            Ok((s, t, n)) => (s, t, n),
             Err(e) => {
                 tracing::warn!(
                     client = %client_id,
@@ -186,6 +186,7 @@ where
         client_stream,
         backend_stream,
         chosen_traffic,
+        backend_name,
         Some(stats),
         client_id,
         &target,

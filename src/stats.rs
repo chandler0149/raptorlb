@@ -280,3 +280,142 @@ impl DomainStatsManager {
         views
     }
 }
+
+/// Live metadata and kill-switch token for an active relayed connection.
+pub struct ActiveConnection {
+    pub id: u64,
+    pub client: String,
+    pub inbound: String,
+    pub protocol: &'static str,
+    pub target: String,
+    pub backend: Arc<str>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_instant: std::time::Instant,
+    pub bytes_up: AtomicU64,
+    pub bytes_down: AtomicU64,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Serializable view of an active connection for `GET /api/connections`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveConnectionView {
+    pub id: u64,
+    pub client: String,
+    pub inbound: String,
+    pub protocol: &'static str,
+    pub target: String,
+    pub backend: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub duration_secs: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+/// RAII guard that automatically removes an active connection entry when the relay exits.
+pub struct ActiveConnectionGuard {
+    id: u64,
+    map: Arc<DashMap<u64, Arc<ActiveConnection>, FastBuildHasher>>,
+    pub conn: Arc<ActiveConnection>,
+}
+
+impl ActiveConnectionGuard {
+    #[inline]
+    pub fn cancel(&self) -> &tokio_util::sync::CancellationToken {
+        &self.conn.cancel
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.map.remove(&self.id);
+    }
+}
+
+/// Lock-free registry of live active connections supporting inspection and kill-switch cancellation.
+#[derive(Clone)]
+pub struct ActiveConnectionManager {
+    next_id: Arc<AtomicU64>,
+    map: Arc<DashMap<u64, Arc<ActiveConnection>, FastBuildHasher>>,
+}
+
+impl ActiveConnectionManager {
+    pub fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            map: Arc::new(DashMap::with_hasher(FastBuildHasher::default())),
+        }
+    }
+
+    pub fn register(
+        &self,
+        client: String,
+        inbound: String,
+        protocol: &'static str,
+        target: String,
+        backend: Arc<str>,
+    ) -> ActiveConnectionGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let conn = Arc::new(ActiveConnection {
+            id,
+            client,
+            inbound,
+            protocol,
+            target,
+            backend,
+            started_at: chrono::Utc::now(),
+            started_instant: std::time::Instant::now(),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        self.map.insert(id, Arc::clone(&conn));
+        ActiveConnectionGuard {
+            id,
+            map: Arc::clone(&self.map),
+            conn,
+        }
+    }
+
+    pub fn list(&self) -> Vec<ActiveConnectionView> {
+        let now = std::time::Instant::now();
+        let mut views: Vec<ActiveConnectionView> = self
+            .map
+            .iter()
+            .map(|entry| {
+                let c = entry.value();
+                ActiveConnectionView {
+                    id: c.id,
+                    client: c.client.clone(),
+                    inbound: c.inbound.clone(),
+                    protocol: c.protocol,
+                    target: c.target.clone(),
+                    backend: c.backend.to_string(),
+                    started_at: c.started_at,
+                    duration_secs: now.duration_since(c.started_instant).as_secs(),
+                    bytes_up: c.bytes_up.load(Ordering::Relaxed),
+                    bytes_down: c.bytes_down.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        views.sort_unstable_by_key(|v| std::cmp::Reverse(v.bytes_up + v.bytes_down));
+        views
+    }
+
+    pub fn kill(&self, id: u64) -> bool {
+        if let Some(entry) = self.map.get(&id) {
+            entry.value().cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn kill_all(&self) -> usize {
+        let mut count = 0;
+        for entry in self.map.iter() {
+            entry.value().cancel.cancel();
+            count += 1;
+        }
+        count
+    }
+}

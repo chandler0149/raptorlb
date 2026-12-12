@@ -180,10 +180,11 @@ pub async fn relay_and_track<I>(
     mut inbound_stream: I,
     mut backend_stream: crate::outbound::BackendStream,
     traffic: Arc<crate::backend::TrafficCounters>,
+    backend_name: Arc<str>,
     inbound_stats: Option<Arc<crate::backend::InboundStats>>,
     client_id: crate::stats::ClientId,
     target: &TargetAddr,
-    protocol_name: &str,
+    protocol_name: &'static str,
     pool: &crate::backend::BackendPool,
 ) -> Result<(), anyhow::Error>
 where
@@ -220,33 +221,62 @@ where
         .total_connections
         .fetch_add(1, Ordering::Relaxed);
 
-    let mut up_counters = crate::relay::StackVec::<4>::new();
+    let inbound_label = inbound_stats
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| protocol_name.to_string());
+    let conn_guard = pool.conn_manager.register(
+        client_id.to_string(),
+        inbound_label,
+        protocol_name,
+        target.to_string(),
+        backend_name,
+    );
+
+    let mut up_counters = crate::relay::StackVec::<5>::new();
     up_counters.push(&traffic.bytes_up);
     if let Some(ref ds) = domain_stats {
         up_counters.push(&ds.tx_bytes);
     }
     up_counters.push(&client_stats.tx_bytes);
+    up_counters.push(&conn_guard.conn.bytes_up);
 
-    let mut down_counters = crate::relay::StackVec::<4>::new();
+    let mut down_counters = crate::relay::StackVec::<5>::new();
     down_counters.push(&traffic.bytes_down);
     if let Some(ref ds) = domain_stats {
         down_counters.push(&ds.rx_bytes);
     }
     down_counters.push(&client_stats.rx_bytes);
+    down_counters.push(&conn_guard.conn.bytes_down);
 
     if let Some(ref stats) = inbound_stats {
         up_counters.push(&stats.tx_bytes);
         down_counters.push(&stats.rx_bytes);
     }
 
-    match crate::relay::relay(
-        &mut inbound_stream,
-        &mut backend_stream,
-        up_counters,
-        down_counters,
-    )
-    .await
-    {
+    let relay_res = tokio::select! {
+        biased;
+        _ = conn_guard.cancel().cancelled() => {
+            tracing::info!(
+                conn_id = conn_guard.conn.id,
+                target = %target,
+                "{} connection killed via kill switch",
+                protocol_name
+            );
+            Ok((
+                conn_guard.conn.bytes_up.load(Ordering::Relaxed),
+                conn_guard.conn.bytes_down.load(Ordering::Relaxed),
+            ))
+        }
+        res = crate::relay::relay(
+            &mut inbound_stream,
+            &mut backend_stream,
+            up_counters,
+            down_counters,
+        ) => res,
+    };
+
+    match relay_res {
         Ok((up, down)) => {
             tracing::debug!(
                 target = %target,

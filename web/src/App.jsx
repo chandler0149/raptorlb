@@ -22,6 +22,9 @@ function App() {
   const [isAddingUrl, setIsAddingUrl] = useState(false);
   const [checkTarget, setCheckTarget] = useState('');
   const [checkResult, setCheckResult] = useState(null); // { blocked: bool } or null or 'loading'
+  const [liveConnections, setLiveConnections] = useState([]);
+  const [connSearch, setConnSearch] = useState('');
+  const [isKillingAll, setIsKillingAll] = useState(false);
 
   const previousInboundsRef = useRef({});
   const previousBackendsRef = useRef({});
@@ -60,6 +63,54 @@ function App() {
       return next;
     });
   };
+
+  const fetchLiveConnections = async () => {
+    try {
+      const host = apiHost.replace(/\/$/, '');
+      const res = await fetch(`${host}/api/connections`);
+      if (res.ok) {
+        const json = await res.json();
+        setLiveConnections(json.connections || []);
+      }
+    } catch (e) {
+      console.error('Failed to fetch active connections', e);
+    }
+  };
+
+  const handleKillConnection = async (id) => {
+    try {
+      const host = apiHost.replace(/\/$/, '');
+      const res = await fetch(`${host}/api/connections/${id}/kill`, { method: 'POST' });
+      if (res.ok) {
+        setLiveConnections((prev) => prev.filter((c) => c.id !== id));
+      }
+    } catch (e) {
+      console.error('Failed to kill connection', e);
+    }
+  };
+
+  const handleKillAllConnections = async () => {
+    if (!window.confirm(`Terminate all ${liveConnections.length} active connections?`)) return;
+    setIsKillingAll(true);
+    try {
+      const host = apiHost.replace(/\/$/, '');
+      const res = await fetch(`${host}/api/connections/kill_all`, { method: 'POST' });
+      if (res.ok) {
+        setLiveConnections([]);
+      }
+    } catch (e) {
+      console.error('Failed to kill all connections', e);
+    } finally {
+      setIsKillingAll(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'connections') return;
+    fetchLiveConnections();
+    const timer = setInterval(fetchLiveConnections, 2000);
+    return () => clearInterval(timer);
+  }, [activeTab, apiHost]);
 
   // Fetch status helper
   const fetchStatus = async () => {
@@ -422,9 +473,9 @@ function App() {
             </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 }}>
-            <span className={`status-badge ${!b.enabled ? 'status-disabled' : (b.healthy ? 'status-healthy' : 'status-unhealthy')}`}>
+            <span className={`status-badge ${!b.enabled ? 'status-disabled' : (b.circuit_open ? 'status-unhealthy' : (b.healthy ? 'status-healthy' : 'status-unhealthy'))}`}>
               <span className="status-dot"></span>
-              {!b.enabled ? 'Disabled' : (b.healthy ? 'Healthy' : 'Unhealthy')}
+              {!b.enabled ? 'Disabled' : (b.circuit_open ? 'Circuit Open' : (b.healthy ? 'Healthy' : 'Unhealthy'))}
             </span>
             <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
               {Math.max(0, b.active_connections)} conn
@@ -443,6 +494,7 @@ function App() {
             <span className="metric-label">Latency</span>
             <span className="metric-value">
               {b.last_latency_ms != null ? `${b.last_latency_ms} ms` : '—'}
+              {b.ewma_latency_ms != null ? ` (EWMA: ${b.ewma_latency_ms} ms)` : ''}
               {b.handshake_latency_ms != null ? ` (HS: ${b.handshake_latency_ms} ms)` : ''}
             </span>
           </div>
@@ -1083,6 +1135,12 @@ function App() {
             >
               Top Domains
             </button>
+            <button
+              className={`tab-btn ${activeTab === 'connections' ? 'active' : ''}`}
+              onClick={() => setActiveTab('connections')}
+            >
+              ⚡ Connections ({totalActiveConns})
+            </button>
           </div>
         </div>
 
@@ -1363,6 +1421,124 @@ function App() {
               </div>
             </div>
 
+          </div>
+        )}
+
+        {activeTab === 'connections' && (
+          <div className="card" style={{ padding: '1.25rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <h3 style={{ margin: 0 }}>⚡ Live Active Connections ({liveConnections.length})</h3>
+                <input
+                  type="text"
+                  value={connSearch}
+                  onChange={(e) => setConnSearch(e.target.value)}
+                  placeholder="Filter by client, target, backend, protocol..."
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-input)',
+                    color: 'var(--text-primary)',
+                    width: '260px',
+                    outline: 'none',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '0.85rem',
+                  }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <button className="tab-btn" onClick={fetchLiveConnections}>
+                  Refresh
+                </button>
+                <button
+                  className="tab-btn"
+                  disabled={liveConnections.length === 0 || isKillingAll}
+                  onClick={handleKillAllConnections}
+                  style={{
+                    background: 'rgba(255, 61, 113, 0.15)',
+                    borderColor: 'var(--accent-red)',
+                    color: 'var(--accent-red)',
+                    opacity: liveConnections.length === 0 || isKillingAll ? 0.5 : 1,
+                  }}
+                >
+                  {isKillingAll ? 'Killing...' : 'Kill All'}
+                </button>
+              </div>
+            </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table className="history-table" style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Client</th>
+                    <th>Protocol / Inbound</th>
+                    <th>Target</th>
+                    <th>Backend</th>
+                    <th>Duration</th>
+                    <th>Traffic (↑ / ↓)</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveConnections
+                    .filter((c) => {
+                      if (!connSearch.trim()) return true;
+                      const q = connSearch.toLowerCase();
+                      return (
+                        String(c.id).includes(q) ||
+                        (c.client || '').toLowerCase().includes(q) ||
+                        (c.target || '').toLowerCase().includes(q) ||
+                        (c.backend || '').toLowerCase().includes(q) ||
+                        (c.protocol || '').toLowerCase().includes(q) ||
+                        (c.inbound || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((c) => (
+                      <tr key={c.id}>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>#{c.id}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{c.client}</td>
+                        <td>
+                          <span style={{ fontWeight: 600 }}>{c.protocol}</span>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{c.inbound}</div>
+                        </td>
+                        <td style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{c.target}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-blue)' }}>{c.backend}</td>
+                        <td>{c.duration_secs}s</td>
+                        <td style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>
+                          <span style={{ color: '#ffa726' }}>↑ {formatBytes(c.bytes_up)}</span>
+                          {' / '}
+                          <span style={{ color: 'var(--accent-green)' }}>↓ {formatBytes(c.bytes_down)}</span>
+                        </td>
+                        <td>
+                          <button
+                            onClick={() => handleKillConnection(c.id)}
+                            style={{
+                              background: 'rgba(255, 61, 113, 0.15)',
+                              border: '1px solid var(--accent-red)',
+                              color: 'var(--accent-red)',
+                              borderRadius: '6px',
+                              padding: '3px 10px',
+                              cursor: 'pointer',
+                              fontSize: '0.8rem',
+                              fontWeight: 600,
+                            }}
+                          >
+                            Kill
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  {liveConnections.length === 0 && (
+                    <tr>
+                      <td colSpan={8} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '1.5rem' }}>
+                        No active connections
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

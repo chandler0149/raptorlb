@@ -63,13 +63,13 @@ fn get_pipe_pool() -> &'static ArrayQueue<(OwnedFd, OwnedFd)> {
 }
 
 struct CounterBatchGuard<'a, 'b> {
-    counters: &'a StackVec<'b, 4>,
+    counters: &'a StackVec<'b, 5>,
     pending: u64,
 }
 
 impl<'a, 'b> CounterBatchGuard<'a, 'b> {
     #[inline]
-    fn new(counters: &'a StackVec<'b, 4>) -> Self {
+    fn new(counters: &'a StackVec<'b, 5>) -> Self {
         Self {
             counters,
             pending: 0,
@@ -220,8 +220,8 @@ pub fn defer_drop(stream: impl Send + 'static) {
 pub async fn relay<'a, A, B>(
     client: &mut A,
     backend: &mut B,
-    up_counters: StackVec<'a, 4>,
-    down_counters: StackVec<'a, 4>,
+    up_counters: StackVec<'a, 5>,
+    down_counters: StackVec<'a, 5>,
 ) -> std::io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + AsRawStreamRef,
@@ -260,7 +260,7 @@ struct TransferState<'a> {
     amt: u64,
     pending_counter_bytes: u64,
     buf: Option<Box<[u8]>>,
-    counters: &'a StackVec<'a, 4>,
+    counters: &'a StackVec<'a, 5>,
 }
 
 impl<'a> Drop for TransferState<'a> {
@@ -276,7 +276,7 @@ impl<'a> Drop for TransferState<'a> {
 }
 
 impl<'a> TransferState<'a> {
-    fn new(counters: &'a StackVec<'a, 4>) -> Self {
+    fn new(counters: &'a StackVec<'a, 5>) -> Self {
         let buf = get_buffer_pool()
             .pop()
             .unwrap_or_else(|| vec![0; BUFFER_SIZE].into_boxed_slice());
@@ -434,8 +434,8 @@ where
 pub async fn large_copy_bidirectional_fallback<'a, A, B>(
     client: &mut A,
     backend: &mut B,
-    up_counters: &'a StackVec<'a, 4>,
-    down_counters: &'a StackVec<'a, 4>,
+    up_counters: &'a StackVec<'a, 5>,
+    down_counters: &'a StackVec<'a, 5>,
 ) -> std::io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -583,7 +583,7 @@ async fn splice_one_way<'a>(
     w_stream: RawStreamRef<'_>,
     pipe_rd: OwnedFd,
     pipe_wr: OwnedFd,
-    counters: &'a StackVec<'a, 4>,
+    counters: &'a StackVec<'a, 5>,
 ) -> std::io::Result<u64> {
     use std::os::unix::io::AsRawFd;
 
@@ -674,8 +674,8 @@ pub async fn splice_bidirectional_with_pipes<'a>(
     stream_a: RawStreamRef<'_>,
     stream_b: RawStreamRef<'_>,
     pipes: Option<PreallocatedPipes>,
-    up_counters: &'a StackVec<'a, 4>,
-    down_counters: &'a StackVec<'a, 4>,
+    up_counters: &'a StackVec<'a, 5>,
+    down_counters: &'a StackVec<'a, 5>,
 ) -> std::io::Result<(u64, u64)> {
     let (pipe1_rd, pipe1_wr, pipe2_rd, pipe2_wr) = match pipes {
         Some(p) => {
@@ -731,9 +731,9 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             let (inbound, _) = proxy_listener.accept().await.unwrap();
             let outbound = TcpStream::connect(addr).await.unwrap();
-            let mut up_vec = StackVec::<4>::new();
+            let mut up_vec = StackVec::<5>::new();
             up_vec.push(&*up_c);
-            let mut down_vec = StackVec::<4>::new();
+            let mut down_vec = StackVec::<5>::new();
             down_vec.push(&*down_c);
 
             splice_bidirectional_with_pipes(

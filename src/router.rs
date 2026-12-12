@@ -131,6 +131,7 @@ pub async fn route_and_connect(
     (
         crate::outbound::BackendStream,
         Arc<crate::backend::TrafficCounters>,
+        Arc<str>,
     ),
     anyhow::Error,
 > {
@@ -146,11 +147,16 @@ pub async fn route_and_connect(
 
     let mut backend_stream: Option<crate::outbound::BackendStream> = None;
     let mut chosen_traffic: Option<Arc<crate::backend::TrafficCounters>> = None;
+    let mut chosen_name: Option<Arc<str>> = None;
 
     let iter = CandidateIter::new(&candidates, target);
 
-    // First pass: try healthy backends.
+    // First pass: try healthy backends whose passive circuit breaker is closed.
     for (index, _, info) in iter {
+        if pool.is_circuit_open(*index) {
+            tracing::debug!(backend = %info.name, "skipping backend with open passive circuit breaker");
+            continue;
+        }
         // Lock-free cache lookup: yields both the pooled stream (if any) and the traffic Arc.
         let pc = pool.get_pooled_connection(*index);
         let (pool_stream, traffic) = match pc {
@@ -216,18 +222,20 @@ pub async fn route_and_connect(
         match conn_res {
             Ok(stream) => {
                 tracing::debug!(backend = %info.name, target = %target, "connected through backend");
+                pool.record_connect_success(*index);
                 backend_stream = Some(stream);
                 chosen_traffic = traffic;
+                chosen_name = Some(Arc::from(info.name.as_str()));
                 break;
             }
             Err(e) => {
                 tracing::debug!(backend = %info.name, error = %e, "backend connect failed, trying next");
-                pool.mark_unhealthy(*index, &format!("connect failed: {}", e));
+                pool.record_connect_failure(*index, &format!("connect failed: {}", e));
             }
         }
     }
 
-    // Second pass: try unhealthy backends as last resort.
+    // Second pass: try unhealthy / half-open backends as last resort.
     if backend_stream.is_none() {
         for (index, _, info) in unhealthy {
             let result = info
@@ -236,15 +244,18 @@ pub async fn route_and_connect(
 
             if let Ok(stream) = result {
                 tracing::debug!(backend = %info.name, target = %target, "connected through unhealthy backend (fallback)");
+                pool.record_connect_success(*index);
                 backend_stream = Some(stream);
                 chosen_traffic = pool.get_traffic_counters(*index);
+                chosen_name = Some(Arc::from(info.name.as_str()));
                 break;
             }
         }
     }
 
-    if let (Some(stream), Some(traffic)) = (backend_stream, chosen_traffic) {
-        Ok((stream, traffic))
+    if let (Some(stream), Some(traffic), Some(name)) = (backend_stream, chosen_traffic, chosen_name)
+    {
+        Ok((stream, traffic, name))
     } else {
         anyhow::bail!("all backends failed for {}", target)
     }

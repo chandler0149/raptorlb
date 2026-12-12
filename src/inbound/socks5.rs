@@ -231,9 +231,9 @@ where
         return Ok(());
     }
 
-    let (backend_stream, chosen_traffic) =
+    let (backend_stream, chosen_traffic, backend_name) =
         match crate::router::route_and_connect(&pool, &target, route_idx).await {
-            Ok((s, t)) => (s, t),
+            Ok((s, t, n)) => (s, t, n),
             Err(e) => {
                 tracing::warn!(target = %target, error = %e, "all backends failed");
                 let reply = build_socks5_reply(REPLY_HOST_UNREACHABLE);
@@ -249,6 +249,7 @@ where
         client_stream,
         backend_stream,
         chosen_traffic,
+        backend_name,
         Some(stats),
         client_id,
         &target,

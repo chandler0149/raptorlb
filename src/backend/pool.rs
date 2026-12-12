@@ -85,6 +85,7 @@ pub struct BackendPool {
     pub ancillary_handle: tokio::runtime::Handle,
     pub client_manager: crate::stats::ClientStatsManager,
     pub domain_manager: crate::stats::DomainStatsManager,
+    pub conn_manager: crate::stats::ActiveConnectionManager,
     pub db_path: Option<String>,
 }
 
@@ -266,6 +267,7 @@ impl BackendPool {
             ancillary_handle: ancillary_handle.clone(),
             client_manager: crate::stats::ClientStatsManager::new(),
             domain_manager: crate::stats::DomainStatsManager::new(),
+            conn_manager: crate::stats::ActiveConnectionManager::new(),
             db_path,
         };
 
@@ -636,6 +638,46 @@ impl BackendPool {
         self.cached.load_full()
     }
 
+    /// Returns `true` if the passive circuit breaker for `index` is currently open.
+    #[inline]
+    pub fn is_circuit_open(&self, index: usize) -> bool {
+        let hot_paths = self.hot_paths.load();
+        hot_paths
+            .get(index)
+            .is_some_and(|hp| !hp.force_healthy && hp.status.lock().is_circuit_open())
+    }
+
+    /// Record a real-traffic connection success for passive circuit-breaker tracking.
+    #[inline]
+    pub fn record_connect_success(&self, index: usize) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            hp.status.lock().record_passive_success();
+        }
+    }
+
+    /// Record a real-traffic connection failure for passive circuit-breaker tracking.
+    /// Trips the circuit breaker open (with exponential backoff) on high failure rate,
+    /// and delegates to `mark_unhealthy` for threshold/history/hook tracking.
+    pub fn record_connect_failure(&self, index: usize, error: &str) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            if hp.force_healthy {
+                return;
+            }
+            let tripped = hp.status.lock().record_passive_failure();
+            if let Some(backoff) = tripped {
+                tracing::warn!(
+                    backend = %hp.info_name,
+                    backoff_secs = backoff.as_secs(),
+                    error = %error,
+                    "passive circuit breaker tripped open"
+                );
+            }
+        }
+        self.mark_unhealthy(index, error);
+    }
+
     /// Mark a backend as healthy only if `index` still refers to `expected_name` (prevents stale reload indices).
     pub fn mark_healthy_checked(
         &self,
@@ -683,6 +725,7 @@ impl BackendPool {
             let was_unhealthy = !status.healthy;
             status.last_check = Some(Instant::now());
             status.last_latency = Some(latency);
+            status.update_ewma(latency);
             if handshake_latency.is_some() {
                 status.last_handshake_latency = handshake_latency;
             }
@@ -697,6 +740,8 @@ impl BackendPool {
                     }
                 }
                 status.healthy = true;
+                status.circuit_open_until = None;
+                status.circuit_trip_count = 0;
             }
             status.consecutive_failures = 0;
 
@@ -1633,5 +1678,97 @@ mod tests {
         assert_eq!(views[0].total_checks, 4);
         assert_eq!(views[0].successful_checks, 3);
         assert!((views[0].health_rate.unwrap() - 0.75).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_ewma_urltest_prefers_stable_node_over_flaky_node() {
+        let mut b_flaky = make_cfg("127.0.0.1:8081", "flaky");
+        b_flaky.unhealthy_threshold = 5;
+        let b_stable = make_cfg("127.0.0.1:8082", "stable");
+
+        let g = GroupConfig {
+            name: "g-ewma".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
+            strategy: GroupStrategy::UrlTest,
+            members: vec![
+                crate::config::GroupMemberConfig::String("flaky".to_string()),
+                crate::config::GroupMemberConfig::String("stable".to_string()),
+            ],
+        };
+
+        let pool = new_test_pool(&[b_flaky, b_stable], &[g], Some(&vec!["g-ewma".to_string()]), None).unwrap();
+
+        // flaky: 35ms raw latency, but 50% health rate (2 ok, 2 fail) -> penalized score ~70ms
+        pool.mark_healthy(0, Duration::from_millis(35), None);
+        pool.mark_unhealthy(0, "err1");
+        pool.mark_unhealthy(0, "err2");
+        pool.mark_healthy(0, Duration::from_millis(35), None);
+
+        // stable: 45ms latency, 100% health rate (4 ok) -> score 45ms
+        for _ in 0..4 {
+            pool.mark_healthy(1, Duration::from_millis(45), None);
+        }
+
+        pool.recalculate_candidates().await;
+        let (healthy, _) = pool.get_candidates().await;
+        assert_eq!(healthy.len(), 2);
+        assert_eq!(healthy[0].2.name, "stable");
+        assert_eq!(healthy[1].2.name, "flaky");
+    }
+
+    #[tokio::test]
+    async fn test_passive_circuit_breaker_trip_and_recover() {
+        let mut b1 = make_cfg("127.0.0.1:8081", "cb-node");
+        b1.unhealthy_threshold = 10; // High active threshold so only passive CB trips
+        let pool = new_test_pool(&[b1], &[], None, None).unwrap();
+
+        assert!(!pool.is_circuit_open(0));
+        // 3 consecutive real-traffic failures trip passive circuit breaker open
+        pool.record_connect_failure(0, "e1");
+        pool.record_connect_failure(0, "e2");
+        assert!(!pool.is_circuit_open(0));
+        pool.record_connect_failure(0, "e3");
+        assert!(pool.is_circuit_open(0));
+
+        // Passive success closes circuit breaker immediately
+        pool.record_connect_success(0);
+        assert!(!pool.is_circuit_open(0));
+    }
+
+    #[test]
+    fn test_active_connection_manager_and_kill_switch() {
+        let mgr = crate::stats::ActiveConnectionManager::new();
+        let g1 = mgr.register(
+            "10.0.0.1".to_string(),
+            "SOCKS5 (:1081)".to_string(),
+            "SOCKS5",
+            "example.com:443".to_string(),
+            Arc::from("us-east-1"),
+        );
+        let g2 = mgr.register(
+            "10.0.0.2".to_string(),
+            "HTTP (:8081)".to_string(),
+            "HTTP",
+            "google.com:443".to_string(),
+            Arc::from("eu-west-1"),
+        );
+
+        assert_eq!(mgr.list().len(), 2);
+        assert!(!g1.cancel().is_cancelled());
+        assert!(mgr.kill(g1.conn.id));
+        assert!(g1.cancel().is_cancelled());
+        assert!(!g2.cancel().is_cancelled());
+
+        let killed = mgr.kill_all();
+        assert_eq!(killed, 2);
+        assert!(g2.cancel().is_cancelled());
+
+        // RAII drop removes entries automatically
+        drop(g1);
+        assert_eq!(mgr.list().len(), 1);
+        drop(g2);
+        assert_eq!(mgr.list().len(), 0);
     }
 }

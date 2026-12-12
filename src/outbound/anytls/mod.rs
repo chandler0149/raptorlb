@@ -50,7 +50,7 @@ pub async fn anytls_connect_fresh(
             next_target = %next_target,
             "dialing AnyTLS backend via chained proxy"
         );
-        let (stream, _via_traffic) = tokio::time::timeout(
+        let (stream, _via_traffic, _via_name) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             Box::pin(crate::router::route_and_connect(
                 pool,

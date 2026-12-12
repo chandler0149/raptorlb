@@ -18,7 +18,9 @@ pub struct BackendStatusView {
     pub healthy: bool,
     pub enabled: bool,
     pub last_latency_ms: Option<u64>,
+    pub ewma_latency_ms: Option<u64>,
     pub handshake_latency_ms: Option<u64>,
+    pub circuit_open: bool,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
     pub total_checks: u64,
@@ -69,6 +71,8 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
 
         let status = e.status.lock();
         let handshake_latency_ms = status.last_handshake_latency.map(|d| d.as_millis() as u64);
+        let ewma_latency_ms = status.ewma_latency_ms.map(|v| v.round() as u64);
+        let circuit_open = status.is_circuit_open();
         let health_rate = status.health_rate();
 
         views.push(BackendStatusView {
@@ -77,6 +81,8 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
             healthy: status.healthy,
             enabled: status.enabled,
             last_latency_ms: status.last_latency.map(|d| d.as_millis() as u64),
+            ewma_latency_ms,
+            circuit_open,
             consecutive_failures: status.consecutive_failures,
             consecutive_successes: status.consecutive_successes,
             total_checks: status.total_checks,
