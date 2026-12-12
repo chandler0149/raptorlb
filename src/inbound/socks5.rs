@@ -205,7 +205,7 @@ where
                 let _ = client_stream.write_all(&reply).await;
                 return Ok(());
             }
-            return handle_udp_associate(client_stream, pool, route_idx).await;
+            return handle_udp_associate(client_stream, pool, local_filter_manager, route_idx).await;
         }
         CMD_CONNECT => {}
         other => {
@@ -350,12 +350,14 @@ pub fn parse_target_addr_from_buf(buf: &[u8]) -> std::io::Result<(TargetAddr, us
 async fn handle_udp_associate<S>(
     mut client_stream: S,
     pool: BackendPool,
+    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
     route_idx: Option<usize>,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use dashmap::DashMap;
+    use tokio_util::sync::CancellationToken;
 
     let inbound_udp = Arc::new(crate::udp::create_tuned_udp_socket()?);
     let local_addr = inbound_udp.local_addr()?;
@@ -370,19 +372,21 @@ where
 
     let backend_map: Arc<DashMap<TargetAddr, Arc<crate::udp::UdpBackendSession>>> =
         Arc::new(DashMap::new());
-    let tcp_abort = Arc::new(tokio::sync::Notify::new());
-    let tcp_abort_clone = tcp_abort.clone();
+    let udp_cancel = CancellationToken::new();
+    let tcp_cancel = udp_cancel.clone();
 
     tokio::spawn(async move {
         let mut buf = [0u8; 1];
         let _ = client_stream.read(&mut buf).await;
-        tcp_abort_clone.notify_waiters();
+        tcp_cancel.cancel();
     });
 
+    const UDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let mut buf = vec![0u8; 65536];
     loop {
         tokio::select! {
-            _ = tcp_abort.notified() => {
+            biased;
+            _ = udp_cancel.cancelled() => {
                 break;
             }
             res = inbound_udp.recv_from(&mut buf) => {
@@ -397,6 +401,16 @@ where
                     Err(_) => continue,
                 };
 
+                let is_blocked = if let Some(ref m) = local_filter_manager {
+                    m.is_blocked(&target)
+                } else {
+                    pool.filter_manager.is_blocked(&target)
+                };
+                if is_blocked {
+                    tracing::debug!(target = %target, "SOCKS5 UDP packet blocked by filter");
+                    continue;
+                }
+
                 let payload = &buf[3 + header_len..len];
 
                 let session = if let Some(session) = backend_map.get(&target) {
@@ -410,27 +424,38 @@ where
                             let session_clone = session.clone();
                             let inbound_clone = inbound_udp.clone();
                             let target_clone = target.clone();
+                            let map_clone = backend_map.clone();
+                            let reader_cancel = udp_cancel.clone();
                             tokio::spawn(async move {
-                                // Pre-write the SOCKS5 UDP reply header once at the front of `back_buf`
-                                // so each received datagram is forwarded with zero per-packet allocations/copies!
                                 let mut back_buf = vec![0u8; 65536 + 262];
                                 let hdr_len = match crate::outbound::socks5::write_target_addr_to_buf(
                                     &target_clone,
                                     &mut back_buf[3..262],
                                 ) {
                                     Ok(n) => 3 + n,
-                                    Err(_) => return,
+                                    Err(_) => {
+                                        map_clone.remove(&target_clone);
+                                        return;
+                                    }
                                 };
                                 loop {
-                                    match session_clone.recv_from(&mut back_buf[hdr_len..hdr_len + 65536]).await {
-                                        Ok((n, _)) => {
-                                            let _ = inbound_clone
-                                                .send_to(&back_buf[..hdr_len + n], client_addr)
-                                                .await;
+                                    tokio::select! {
+                                        biased;
+                                        _ = reader_cancel.cancelled() => break,
+                                        recv_res = tokio::time::timeout(
+                                            UDP_IDLE_TIMEOUT,
+                                            session_clone.recv_from(&mut back_buf[hdr_len..hdr_len + 65536]),
+                                        ) => match recv_res {
+                                            Ok(Ok((n, _))) => {
+                                                let _ = inbound_clone
+                                                    .send_to(&back_buf[..hdr_len + n], client_addr)
+                                                    .await;
+                                            }
+                                            _ => break,
                                         }
-                                        Err(_) => break,
                                     }
                                 }
+                                map_clone.remove(&target_clone);
                             });
 
                             session
@@ -446,6 +471,8 @@ where
             }
         }
     }
+    udp_cancel.cancel();
+    backend_map.clear();
     Ok(())
 }
 

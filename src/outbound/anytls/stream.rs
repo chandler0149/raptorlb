@@ -49,12 +49,8 @@ impl Drop for AnytlsStream {
             .tx
             .send(Frame::new(CMD_FIN, self.stream_id, Bytes::new()));
 
-        // Remove from manager
-        let manager = self.manager.clone();
-        let stream_id = self.stream_id;
-        tokio::spawn(async move {
-            manager.remove_stream(stream_id).await;
-        });
+        // Remove from manager synchronously (safe even on non-Tokio threads like raptorlb-fd-closer)
+        self.manager.remove_stream(self.stream_id);
     }
 }
 

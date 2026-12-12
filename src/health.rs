@@ -55,8 +55,20 @@ pub async fn run_health_checker(
         "health checker started"
     );
 
+    // Build TLS ClientConfig once instead of cloning ~140 root certs on every check cycle.
+    let tls_config = if check_target.is_https {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Some(Arc::new(config))
+    } else {
+        None
+    };
+
     let mut ticker = time::interval(interval);
-    let mut last_check = Instant::now() - Duration::from_secs(3600); // long time ago
+    let mut last_check: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -71,38 +83,34 @@ pub async fn run_health_checker(
                 }
                 // Debounce/Throttle: run at most once every 2 seconds
                 let now = Instant::now();
-                if now.duration_since(last_check) >= Duration::from_secs(2) {
+                let should_run = last_check
+                    .map(|lc| now.duration_since(lc) >= Duration::from_secs(2))
+                    .unwrap_or(true);
+                if should_run {
                     tracing::info!("Triggering immediate health check due to default route/network change");
-                    check_all_backends(&pool, &check_target, timeout).await;
-                    last_check = Instant::now();
+                    check_all_backends(&pool, &check_target, timeout, &tls_config, &cancel).await;
+                    last_check = Some(Instant::now());
                 } else {
                     tracing::debug!("Throttling route change health check trigger");
                 }
             }
             _ = ticker.tick() => {
-                check_all_backends(&pool, &check_target, timeout).await;
-                last_check = Instant::now();
+                check_all_backends(&pool, &check_target, timeout, &tls_config, &cancel).await;
+                last_check = Some(Instant::now());
             }
         }
     }
 }
 
 /// Probe all backends concurrently.
-async fn check_all_backends(pool: &BackendPool, target: &ProbeTarget, timeout: Duration) {
+async fn check_all_backends(
+    pool: &BackendPool,
+    target: &ProbeTarget,
+    timeout: Duration,
+    tls_config: &Option<Arc<ClientConfig>>,
+    cancel: &CancellationToken,
+) {
     let backends = pool.get_backends_in_order().await;
-
-    // Pre-initialize TLS config if needed to avoid repeating it for each backend.
-    let tls_config = if target.is_https {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Some(Arc::new(config))
-    } else {
-        None
-    };
-
     let mut handles = Vec::with_capacity(backends.len());
 
     for (index, info, _healthy, enabled) in backends {
@@ -113,16 +121,44 @@ async fn check_all_backends(pool: &BackendPool, target: &ProbeTarget, timeout: D
         let target = target.clone();
         let info = info.clone();
         let tls_config = tls_config.clone();
+        let cancel_c = cancel.clone();
 
         handles.push(tokio::spawn(check_single_backend(
-            pool, index, info, target, timeout, tls_config,
+            pool, index, info, target, timeout, tls_config, cancel_c,
         )));
     }
 
-    // Wait for all checks to complete.
+    // Wait for all checks to complete (or exit promptly on cancellation).
     for handle in handles {
         let _ = handle.await;
     }
+}
+
+async fn probe_once(
+    pool: &BackendPool,
+    info: &crate::backend::BackendInfo,
+    target: &ProbeTarget,
+    timeout: Duration,
+    tls_config: &Option<Arc<ClientConfig>>,
+) -> std::io::Result<Duration> {
+    let attempt_start = Instant::now();
+    let stream = info
+        .connect_target_fresh(&target.addr, timeout, Some(pool))
+        .await?;
+    let handshake_latency = attempt_start.elapsed();
+
+    if let Some(config) = tls_config {
+        let connector = TlsConnector::from(config.clone());
+        let domain = ServerName::try_from(target.host.clone()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid DNS name")
+        })?;
+        let mut tls_stream = connector.connect(domain, stream).await?;
+        perform_http_get(&mut tls_stream, target).await?;
+    } else {
+        let mut stream = stream;
+        perform_http_get(&mut stream, target).await?;
+    }
+    Ok(handshake_latency)
 }
 
 async fn check_single_backend(
@@ -132,6 +168,7 @@ async fn check_single_backend(
     target: ProbeTarget,
     timeout: Duration,
     tls_config: Option<Arc<ClientConfig>>,
+    cancel: CancellationToken,
 ) {
     let start = Instant::now();
 
@@ -139,26 +176,39 @@ async fn check_single_backend(
         // Probe with a fresh connection so health checks verify end-to-end
         // reachability without stealing pre-warmed connections or polluting
         // data-plane pool_hits / pool_misses / pool_stale counters.
-        let stream = info
-            .connect_target_fresh(&target.addr, timeout, Some(&pool))
-            .await?;
-        let handshake_latency = start.elapsed();
-
-        let res = if let Some(config) = tls_config.clone() {
-            let connector = TlsConnector::from(config);
-            let domain = ServerName::try_from(target.host.clone()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid DNS name")
-            })?;
-            let mut tls_stream = connector.connect(domain, stream).await?;
-            perform_http_get(&mut tls_stream, &target).await
-        } else {
-            let mut stream = stream;
-            perform_http_get(&mut stream, &target).await
-        };
-        res.map(|_| handshake_latency)
+        // Retry once on transient EOF/reset (e.g., Shadowsocks/CDN dropping a single probe).
+        match probe_once(&pool, &info, &target, timeout, &tls_config).await {
+            Ok(hl) => Ok(hl),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                tracing::debug!(
+                    backend = %info.name,
+                    error = %e,
+                    "transient EOF/reset during health check; retrying once"
+                );
+                probe_once(&pool, &info, &target, timeout, &tls_config).await
+            }
+            Err(e) => Err(e),
+        }
     };
 
-    match tokio::time::timeout(timeout, result).await {
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        res = tokio::time::timeout(timeout, result) => res,
+    };
+
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    match outcome {
         Ok(Ok(handshake_latency)) => {
             let latency = start.elapsed();
             tracing::debug!(
@@ -166,7 +216,7 @@ async fn check_single_backend(
                 latency_ms = latency.as_millis() as u64,
                 "health check passed"
             );
-            pool.mark_healthy(index, latency, Some(handshake_latency));
+            pool.mark_healthy_checked(index, &info.name, latency, Some(handshake_latency));
         }
         Ok(Err(e)) => {
             tracing::debug!(
@@ -174,14 +224,14 @@ async fn check_single_backend(
                 error = %e,
                 "health check failed"
             );
-            pool.mark_unhealthy(index, &e.to_string());
+            pool.mark_unhealthy_checked(index, &info.name, &e.to_string());
         }
         Err(_) => {
             tracing::debug!(
                 backend = %info.name,
                 "health check timed out"
             );
-            pool.mark_unhealthy(index, "health check timed out");
+            pool.mark_unhealthy_checked(index, &info.name, "health check timed out");
         }
     }
 }
@@ -261,4 +311,99 @@ fn parse_check_target(target_str: &str) -> anyhow::Result<ProbeTarget> {
         },
         is_https,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_health_check_retries_once_on_transient_early_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_c = attempt.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = attempt_c.fetch_add(1, AtomicOrdering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf).await;
+                    if n == 0 {
+                        // First probe hits early EOF (peer closes immediately)
+                        drop(s);
+                    } else {
+                        // Retry succeeds
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let direct_cfg = crate::config::BackendConfig {
+            unhealthy_threshold: 1,
+            recover_threshold: 1,
+            hooks: vec![],
+            tcp: None,
+            network: None,
+            backend_type: "direct".to_string(),
+            address: None,
+            username: None,
+            password: None,
+            name: Some("direct-hc".to_string()),
+            pool_size: 0,
+            bind_interface: None,
+            tls: None,
+            enabled: Some(true),
+            force_healthy: false,
+            via: None,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(0u64);
+        let pool = BackendPool::new(
+            &[direct_cfg],
+            &[],
+            None,
+            None,
+            rx,
+            &crate::config::FilterConfig::default(),
+            tokio::runtime::Handle::current(),
+            std::collections::HashSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let info = pool.get_backends_in_order().await[0].1.clone();
+        let target = ProbeTarget {
+            addr: TargetAddr::Ip(target_addr),
+            host: target_addr.ip().to_string(),
+            path: "/generate_204".to_string(),
+            is_https: false,
+        };
+
+        check_single_backend(
+            pool.clone(),
+            0,
+            info,
+            target,
+            Duration::from_secs(5),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(attempt.load(AtomicOrdering::SeqCst), 2);
+        let views = pool.status_views().await;
+        assert!(views[0].healthy);
+        assert_eq!(views[0].successful_checks, 1);
+        assert_eq!(views[0].total_checks, 1);
+    }
 }

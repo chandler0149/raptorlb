@@ -182,6 +182,15 @@ impl BackendStream {
     pub fn boxed(s: Pin<Box<dyn AsyncReadWrite>>) -> Self {
         Self::new(RawBackendStream::Boxed(s))
     }
+
+    /// Return the remote IP address of the underlying TCP stream, if available.
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        match &self.inner {
+            RawBackendStream::Tcp(s) => s.peer_addr().ok().map(|a| a.ip()),
+            RawBackendStream::Tls(s) => s.get_ref().0.peer_ip(),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for BackendStream {
@@ -377,11 +386,22 @@ pub async fn tcp_connect_raw<A: tokio::net::ToSocketAddrs>(
     timeout: std::time::Duration,
     congestion: Option<&str>,
 ) -> io::Result<TcpStream> {
-    let addrs = tokio::net::lookup_host(addr).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let addrs = tokio::time::timeout_at(deadline, tokio::net::lookup_host(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
     let mut last_err = None;
 
     for socket_addr in addrs {
-        match tcp_connect_socket_addr(socket_addr, bind_interface, timeout, congestion).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection timed out",
+            ));
+            break;
+        }
+        match tcp_connect_socket_addr(socket_addr, bind_interface, remaining, congestion).await {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),
         }
@@ -493,7 +513,9 @@ pub async fn connect_endpoint(
             None => tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string())
                 .unwrap(),
         };
-        let tls_stream = tls.connect(server_name, stream).await?;
+        let tls_stream = tokio::time::timeout(timeout, tls.connect(server_name, stream))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
         Ok(BackendStream::tls(tls_stream))
     } else {
         Ok(stream)

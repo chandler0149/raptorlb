@@ -75,30 +75,24 @@ fn compute_start(sg: &crate::scheduler::SubGroupCache, target: &TargetAddr) -> u
     }
 }
 
-const MAX_INLINE_SUBGROUPS: usize = 16;
-
-/// Zero-allocation iterator over candidates. Borrows from `CachedCandidates`
-/// and yields `&(backend_idx, weight, Arc<BackendInfo>)` references — no
-/// `Arc::clone()` per connection.
+/// Zero-allocation lazy iterator over candidates. Borrows from `CachedCandidates`
+/// and computes each subgroup's start offset lazily only if previous subgroups fail.
 pub struct CandidateIter<'a> {
     subgroups: &'a [crate::scheduler::SubGroupCache],
-    starts: [usize; MAX_INLINE_SUBGROUPS],
+    target: &'a TargetAddr,
     sg_idx: usize,
     offset: usize,
+    current_start: usize,
 }
 
 impl<'a> CandidateIter<'a> {
-    pub fn new(candidates: &'a crate::scheduler::CachedCandidates, target: &TargetAddr) -> Self {
-        let count = candidates.subgroups.len().min(MAX_INLINE_SUBGROUPS);
-        let mut starts = [0usize; MAX_INLINE_SUBGROUPS];
-        for i in 0..count {
-            starts[i] = compute_start(&candidates.subgroups[i], target);
-        }
+    pub fn new(candidates: &'a crate::scheduler::CachedCandidates, target: &'a TargetAddr) -> Self {
         CandidateIter {
-            subgroups: &candidates.subgroups[..count],
-            starts,
+            subgroups: &candidates.subgroups,
+            target,
             sg_idx: 0,
             offset: 0,
+            current_start: 0,
         }
     }
 }
@@ -119,7 +113,10 @@ impl<'a> Iterator for CandidateIter<'a> {
                 self.offset = 0;
                 continue;
             }
-            let pos = (self.starts[self.sg_idx] + self.offset) % len;
+            if self.offset == 0 {
+                self.current_start = compute_start(sg, self.target);
+            }
+            let pos = (self.current_start + self.offset) % len;
             self.offset += 1;
             return Some(&sg.healthy[pos]);
         }
@@ -166,7 +163,16 @@ pub async fn route_and_connect(
             Err(std::io::Error::new(std::io::ErrorKind::Other, "no pool"));
 
         if let Some(stream) = pool_stream {
-            match info.connect_target_pooled(stream, target).await {
+            let pooled_res =
+                tokio::time::timeout(backend_timeout, info.connect_target_pooled(stream, target))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "pooled connect timed out",
+                        ))
+                    });
+            match pooled_res {
                 Ok(s) => {
                     tracing::debug!(backend = %info.name, "using pooled connection");
                     if let Some(ref tc) = traffic {
@@ -194,9 +200,17 @@ pub async fn route_and_connect(
         }
 
         if try_fresh {
-            conn_res = info
-                .connect_target_fresh(target, backend_timeout, Some(pool))
-                .await;
+            conn_res = tokio::time::timeout(
+                backend_timeout,
+                info.connect_target_fresh(target, backend_timeout, Some(pool)),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "backend connect timed out",
+                ))
+            });
         }
 
         match conn_res {
@@ -267,25 +281,29 @@ pub async fn route_and_connect_udp(
         } else if info.is_shadowsocks() {
             let ss_cfg = info.ss_config.as_ref().unwrap();
             let ss_ctx = info.ss_context.as_ref().unwrap().clone();
-            if let Ok(socket) =
-                ::shadowsocks::relay::udprelay::ProxySocket::connect(ss_ctx, ss_cfg.as_ref()).await
-            {
-                let server_addr = match ss_cfg.addr() {
-                    ::shadowsocks::config::ServerAddr::SocketAddr(sa) => *sa,
-                    ::shadowsocks::config::ServerAddr::DomainName(domain, port) => {
-                        if let Ok(mut addrs) =
-                            tokio::net::lookup_host((domain.as_str(), *port)).await
-                        {
-                            if let Some(addr) = addrs.next() {
-                                addr
-                            } else {
-                                continue;
-                            }
+            // Resolve the real Shadowsocks server endpoint (handles domain-named SS backends
+            // where ss_cfg.addr() holds a placeholder 0.0.0.0 address).
+            let server_addr = match &info.endpoint {
+                crate::backend::BackendEndpoint::Tcp {
+                    resolved_addr: Some(sa),
+                    ..
+                } => *sa,
+                crate::backend::BackendEndpoint::Tcp { host, port, .. } => {
+                    if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), *port)).await {
+                        if let Some(addr) = addrs.next() {
+                            addr
                         } else {
                             continue;
                         }
+                    } else {
+                        continue;
                     }
-                };
+                }
+                _ => continue,
+            };
+            if let Ok(socket) =
+                ::shadowsocks::relay::udprelay::ProxySocket::connect(ss_ctx, ss_cfg.as_ref()).await
+            {
                 return Ok((
                     crate::udp::UdpBackendSession::Shadowsocks {
                         socket,
@@ -294,23 +312,34 @@ pub async fn route_and_connect_udp(
                     traffic,
                 ));
             }
+        } else if info.is_anytls() {
+            // AnyTLS does not support UDP associate
+            continue;
         } else {
             // SOCKS5
             if let Ok(tcp_stream) =
                 crate::outbound::connect_endpoint(info, backend_timeout, Some(pool)).await
             {
+                let peer_ip = tcp_stream.peer_ip();
                 if let Ok(tcp_stream) =
                     crate::outbound::socks5::socks5h_authenticate(tcp_stream, info).await
                 {
-                    if let Ok((tcp_stream, backend_relay_addr)) =
+                    if let Ok((tcp_stream, mut backend_relay_addr)) =
                         crate::outbound::socks5::socks5h_udp_associate(tcp_stream).await
                     {
+                        // RFC 1928: if BND.ADDR is unspecified (0.0.0.0 / ::), use the backend's TCP peer IP.
+                        if backend_relay_addr.ip().is_unspecified() {
+                            if let Some(ip) = peer_ip {
+                                backend_relay_addr.set_ip(ip);
+                            }
+                        }
                         if let Ok(socket) = crate::udp::create_tuned_udp_socket() {
                             return Ok((
                                 crate::udp::UdpBackendSession::Socks5 {
                                     socket,
                                     backend_relay_addr,
                                     _tcp: parking_lot::Mutex::new(tcp_stream),
+                                    recv_scratch: tokio::sync::Mutex::new(Vec::new()),
                                 },
                                 traffic,
                             ));

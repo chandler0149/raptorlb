@@ -469,11 +469,11 @@ mod imp {
 
         domain = domain.trim();
 
-        // Hosts file format: IP domain
-        let parts: Vec<&str> = domain.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if parts[0].parse::<std::net::IpAddr>().is_ok() {
-                domain = parts[1];
+        // Hosts file format: IP domain (zero-allocation whitespace scan)
+        let mut parts = domain.split_whitespace();
+        if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
+            if first.parse::<std::net::IpAddr>().is_ok() {
+                domain = second;
             }
         }
 
@@ -512,60 +512,17 @@ mod imp {
                     info.bind_interface.as_deref(),
                 )
                 .await?);
-            } else if info.is_shadowsocks() {
-                let ss_cfg = info.ss_config.as_ref().unwrap();
-                let ss_ctx = info.ss_context.as_ref().unwrap().clone();
-                let pc = pool.get_pooled_connection(index);
-                match pc {
-                    Some(crate::backend::PooledConn {
-                        stream: Some(pooled),
-                        ..
-                    }) => {
-                        return Ok(crate::outbound::ss_connect_pooled(
-                            pooled, ss_cfg, ss_ctx, target,
-                        ));
-                    }
-                    _ => {
-                        return Ok(crate::outbound::ss_connect_fresh(
-                            &info,
-                            ss_cfg,
-                            ss_ctx,
-                            target,
-                            timeout,
-                            Some(pool),
-                        )
-                        .await?);
-                    }
-                }
-            } else {
-                let pc = pool.get_pooled_connection(index);
-                match pc {
-                    Some(crate::backend::PooledConn {
-                        stream: Some(pooled),
-                        ..
-                    }) => match crate::outbound::socks5h_connect_target(pooled, target).await {
-                        Ok(s) => return Ok(s),
-                        Err(_) => {
-                            return Ok(crate::outbound::socks5h_connect(
-                                &info,
-                                target,
-                                timeout,
-                                Some(pool),
-                            )
-                            .await?);
-                        }
-                    },
-                    _ => {
-                        return Ok(crate::outbound::socks5h_connect(
-                            &info,
-                            target,
-                            timeout,
-                            Some(pool),
-                        )
-                        .await?);
-                    }
+            }
+            if let Some(crate::backend::PooledConn {
+                stream: Some(pooled),
+                ..
+            }) = pool.get_pooled_connection(index)
+            {
+                if let Ok(s) = info.connect_target_pooled(pooled, target).await {
+                    return Ok(s);
                 }
             }
+            return Ok(info.connect_target_fresh(target, timeout, Some(pool)).await?);
         }
 
         tracing::warn!(backend = %name, "specified backend not found in pool, falling back to direct connection");
@@ -606,14 +563,18 @@ mod imp {
                 path.to_string()
             };
 
+            // Use HTTP/1.0 so servers never emit Transfer-Encoding: chunked, and enforce
+            // both a transfer timeout and a 64 MiB response size cap.
             let request = format!(
-                "GET {} HTTP/1.1\r\n\
+                "GET {} HTTP/1.0\r\n\
              Host: {}\r\n\
-             User-Agent: raptorlb/1.2.0\r\n\
+             User-Agent: raptorlb/1.5.1\r\n\
              Connection: close\r\n\r\n",
                 path_with_query, host
             );
 
+            const MAX_FILTER_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+            let transfer_timeout = Duration::from_secs(60);
             let mut body_buf = Vec::new();
             if url.scheme() == "https" {
                 let mut root_store = RootCertStore::empty();
@@ -625,16 +586,31 @@ mod imp {
                 let domain = ServerName::try_from(host).map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid DNS name")
                 })?;
-                let mut tls_stream = connector.connect(domain, stream).await?;
-
-                tls_stream.write_all(request.as_bytes()).await?;
-                tls_stream.flush().await?;
-                tls_stream.read_to_end(&mut body_buf).await?;
+                tokio::time::timeout(transfer_timeout, async {
+                    let mut tls_stream = connector.connect(domain, stream).await?;
+                    tls_stream.write_all(request.as_bytes()).await?;
+                    tls_stream.flush().await?;
+                    tls_stream
+                        .take(MAX_FILTER_RESPONSE_BYTES)
+                        .read_to_end(&mut body_buf)
+                        .await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("HTTPS filter download timed out"))??;
             } else {
                 let mut stream = stream;
-                stream.write_all(request.as_bytes()).await?;
-                stream.flush().await?;
-                stream.read_to_end(&mut body_buf).await?;
+                tokio::time::timeout(transfer_timeout, async {
+                    stream.write_all(request.as_bytes()).await?;
+                    stream.flush().await?;
+                    stream
+                        .take(MAX_FILTER_RESPONSE_BYTES)
+                        .read_to_end(&mut body_buf)
+                        .await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("HTTP filter download timed out"))??;
             }
 
             if let Some(next_url) = parse_http_redirect(&body_buf, &url)? {
@@ -730,7 +706,7 @@ mod imp {
         config: crate::config::FilterConfig,
         cancel: CancellationToken,
     ) {
-        if !config.enabled {
+        if !config.enabled && !manager.is_enabled() {
             return;
         }
 
@@ -743,12 +719,13 @@ mod imp {
         let cancel_clone = cancel.clone();
 
         tokio::spawn(async move {
-            let interval = Duration::from_secs(config_clone.update_interval_hours * 3600);
+            let interval = Duration::from_secs(config_clone.update_interval_hours.max(1) * 3600);
             let mut ticker = tokio::time::interval(interval);
             // Consume the first immediate tick so we wait for the actual interval in the loop.
             ticker.tick().await;
 
             loop {
+                let prev_cache = manager_clone.cached_remote_contents.read().await.clone();
                 let mut new_cache = std::collections::HashMap::new();
                 let combined_urls: std::collections::HashSet<String> = manager_clone
                     .get_urls()
@@ -765,6 +742,10 @@ mod imp {
                         }
                         Err(e) => {
                             tracing::error!(url = %url, error = %e, "failed to download filter list");
+                            // Preserve previous cached content on transient download failure.
+                            if let Some(old) = prev_cache.get(url) {
+                                new_cache.insert(url.clone(), old.clone());
+                            }
                         }
                     }
                 }

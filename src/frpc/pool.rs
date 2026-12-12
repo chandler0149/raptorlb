@@ -26,6 +26,7 @@ use super::yamux::{FrpWorkStream, YamuxSession};
 pub(super) struct FrpcConnectionPool {
     connector: Arc<FrpcConnector>,
     pool_rx: flume::Receiver<FrpWorkStream>,
+    notify: Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
     counters: Arc<FrpcRuntimeCounters>,
 }
@@ -38,17 +39,20 @@ impl FrpcConnectionPool {
     ) -> Arc<Self> {
         let cap = pool_size.max(1);
         let (tx, rx) = flume::bounded(cap);
+        let notify = Arc::new(tokio::sync::Notify::new());
         let cancel = CancellationToken::new();
 
         let connector_bg = connector.clone();
+        let notify_bg = notify.clone();
         let cancel_bg = cancel.clone();
         tokio::spawn(async move {
-            refill_frpc_pool_task(connector_bg, tx, cap, cancel_bg).await;
+            refill_frpc_pool_task(connector_bg, tx, cap, notify_bg, cancel_bg).await;
         });
 
         Arc::new(Self {
             connector,
             pool_rx: rx,
+            notify,
             cancel,
             counters,
         })
@@ -56,12 +60,18 @@ impl FrpcConnectionPool {
 
     /// Acquire a work connection from the pre-connected pool, or establish a fresh one if empty.
     pub(super) async fn acquire(&self) -> Result<FrpWorkStream> {
+        let mut popped = false;
         while let Ok(stream) = self.pool_rx.try_recv() {
+            popped = true;
             if stream.is_alive() {
+                self.notify.notify_one();
                 self.counters.pool_hits.fetch_add(1, Ordering::Relaxed);
                 tracing::trace!("frpc work connection acquired from connection pool (hit)");
                 return Ok(stream);
             }
+        }
+        if popped {
+            self.notify.notify_one();
         }
         self.counters.pool_misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!("frpc connection pool empty (miss), connecting on-demand");
@@ -83,26 +93,14 @@ async fn refill_frpc_pool_task(
     connector: Arc<FrpcConnector>,
     tx: flume::Sender<FrpWorkStream>,
     target: usize,
+    notify: Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
 ) {
     let mut join_set = tokio::task::JoinSet::new();
-    let mut pending_stream: Option<FrpWorkStream> = None;
 
     loop {
-        if let Some(stream) = pending_stream.take() {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                res = tx.send_async(stream) => {
-                    if res.is_err() {
-                        return; // Pool receiver dropped
-                    }
-                }
-            }
-            continue;
-        }
-
-        while join_set.len() < target {
+        let needed = target.saturating_sub(tx.len() + join_set.len());
+        for _ in 0..needed {
             let conn = connector.clone();
             join_set.spawn(async move {
                 let res = conn.connect_pooled().await;
@@ -116,14 +114,13 @@ async fn refill_frpc_pool_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            Some(res) = join_set.join_next() => {
+            _ = notify.notified(), if tx.len() + join_set.len() < target => {}
+            Some(res) = join_set.join_next(), if !join_set.is_empty() => {
                 match res {
                     Ok(Ok(stream)) => {
                         match tx.try_send(stream) {
                             Ok(()) => {}
-                            Err(flume::TrySendError::Full(stream)) => {
-                                pending_stream = Some(stream);
-                            }
+                            Err(flume::TrySendError::Full(_)) => {}
                             Err(flume::TrySendError::Disconnected(_)) => return,
                         }
                     }
@@ -133,6 +130,7 @@ async fn refill_frpc_pool_task(
                     Err(_) => {}
                 }
             }
+            _ = notify.notified() => {}
         }
     }
 }

@@ -12,7 +12,41 @@ use crate::outbound::TargetAddr;
 use crate::relay::AsRawStreamRef;
 use crate::tls::MaybeTlsStream;
 
-/// Handle a single HTTP stream directly using pre-built TLS acceptor and Arc credentials.
+/// Pre-encoded HTTP Basic Proxy-Authorization header (`"Basic <base64>"`).
+#[derive(Clone)]
+pub struct PrebuiltHttpAuth {
+    expected_header: Option<Arc<[u8]>>,
+}
+
+impl PrebuiltHttpAuth {
+    pub fn new(username: Option<String>, password: Option<String>) -> Self {
+        use base64::Engine;
+        let expected_header = match (username, password) {
+            (Some(u), Some(p)) => {
+                let raw = format!("{}:{}", u, p);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+                let hdr = format!("Basic {}", b64);
+                Some(Arc::from(hdr.as_bytes()))
+            }
+            _ => None,
+        };
+        Self { expected_header }
+    }
+}
+
+#[inline]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Handle a single HTTP stream directly using pre-built TLS acceptor and pre-encoded auth header.
 pub async fn serve_http_stream_prebuilt<S>(
     stream: S,
     client_id: crate::stats::ClientId,
@@ -20,8 +54,7 @@ pub async fn serve_http_stream_prebuilt<S>(
     stats: Arc<crate::backend::InboundStats>,
     local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
-    username: Option<Arc<String>>,
-    password: Option<Arc<String>>,
+    auth: PrebuiltHttpAuth,
     route_idx: Option<usize>,
 ) -> anyhow::Result<()>
 where
@@ -34,8 +67,7 @@ where
         stats,
         local_filter_manager,
         tls_acceptor,
-        username,
-        password,
+        auth,
         route_idx,
     )
     .await
@@ -49,8 +81,7 @@ async fn handle_http_connection<S>(
     stats: Arc<crate::backend::InboundStats>,
     local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
-    username: Option<Arc<String>>,
-    password: Option<Arc<String>>,
+    auth: PrebuiltHttpAuth,
     route_idx: Option<usize>,
 ) -> anyhow::Result<()>
 where
@@ -84,21 +115,12 @@ where
         }
     };
 
-    if let (Some(u), Some(p)) = (username, password) {
-        let expected_auth = format!("{}:{}", u, p);
-        use base64::Engine;
-        let expected_base64 = base64::engine::general_purpose::STANDARD.encode(expected_auth);
-        let expected_header = format!("Basic {}", expected_base64);
-
+    if let Some(ref expected) = auth.expected_header {
         let mut auth_ok = false;
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("proxy-authorization") {
-                if let Ok(v) = std::str::from_utf8(value) {
-                    if v == expected_header {
-                        auth_ok = true;
-                        break;
-                    }
-                }
+        for (name, value) in &headers {
+            if name.eq_ignore_ascii_case("proxy-authorization") && ct_eq(value, expected) {
+                auth_ok = true;
+                break;
             }
         }
 
@@ -145,14 +167,19 @@ where
             }
         };
 
-    // If CONNECT, respond with 200 Connection Established.
-    // Otherwise, we forward the read buffer (headers + any extra read data) to the SOCKS5h backend first.
+    // If CONNECT, respond with 200 Connection Established and forward any pipelined bytes.
+    // Otherwise, sanitize proxy headers (strip Proxy-Authorization / Proxy-Connection) and
+    // rewrite absolute-URI request lines to origin-form before forwarding to the origin.
     if method == "CONNECT" {
         client_stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
+        if pos < buf.len() {
+            backend_stream.write_all(&buf[pos..]).await?;
+        }
     } else {
-        backend_stream.write_all(&buf).await?;
+        let sanitized = rewrite_plain_http_request(&buf[..pos], &buf[pos..]);
+        backend_stream.write_all(&sanitized).await?;
     }
 
     crate::inbound::relay_and_track(
@@ -166,6 +193,69 @@ where
         &pool,
     )
     .await
+}
+
+/// Strip hop-by-hop proxy headers (especially `Proxy-Authorization`) and rewrite
+/// absolute-URI request targets (`GET http://host/path HTTP/1.1`) into origin-form (`GET /path HTTP/1.1`).
+fn rewrite_plain_http_request(header_bytes: &[u8], body_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header_bytes.len() + body_bytes.len());
+    let mut lines = header_bytes.split(|&b| b == b'\n');
+
+    if let Some(first_line_raw) = lines.next() {
+        let first_line = first_line_raw.strip_suffix(b"\r").unwrap_or(first_line_raw);
+        if let Ok(line_str) = std::str::from_utf8(first_line) {
+            let mut parts = line_str.splitn(3, ' ');
+            if let (Some(method), Some(uri), Some(version)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                let origin_uri = if let Some(rest) = uri
+                    .strip_prefix("http://")
+                    .or_else(|| uri.strip_prefix("https://"))
+                {
+                    if let Some(slash) = rest.find('/') {
+                        &rest[slash..]
+                    } else {
+                        "/"
+                    }
+                } else {
+                    uri
+                };
+                out.extend_from_slice(method.as_bytes());
+                out.push(b' ');
+                out.extend_from_slice(origin_uri.as_bytes());
+                out.push(b' ');
+                out.extend_from_slice(version.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            } else {
+                out.extend_from_slice(first_line);
+                out.extend_from_slice(b"\r\n");
+            }
+        } else {
+            out.extend_from_slice(first_line);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+
+    for line_raw in lines {
+        let line = line_raw.strip_suffix(b"\r").unwrap_or(line_raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = &line[..colon];
+            if name.eq_ignore_ascii_case(b"proxy-authorization")
+                || name.eq_ignore_ascii_case(b"proxy-connection")
+            {
+                continue;
+            }
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body_bytes);
+    out
 }
 
 /// Read HTTP headers until \r\n\r\n, up to max 8192 bytes.

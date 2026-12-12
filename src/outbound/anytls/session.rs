@@ -2,10 +2,11 @@ use crate::outbound::BackendStream;
 use bytes::{Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream;
+use tokio_util::sync::CancellationToken;
 
 use super::protocol::*;
 use super::stream::AnytlsStream;
@@ -21,7 +22,15 @@ pub struct SessionManager {
     ctrl_tx: mpsc::UnboundedSender<Control>,
     next_stream_id: AtomicU32,
     tx: mpsc::UnboundedSender<Frame>,
-    alive: std::sync::atomic::AtomicBool,
+    alive: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+impl Drop for SessionManager {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.cancel.cancel();
+    }
 }
 
 pub struct Session {
@@ -63,18 +72,31 @@ impl Session {
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Control>();
 
+        let alive = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::new();
+
         let manager = Arc::new(SessionManager {
             ctrl_tx,
             next_stream_id: AtomicU32::new(1),
             tx: tx.clone(),
-            alive: std::sync::atomic::AtomicBool::new(true),
+            alive: alive.clone(),
+            cancel: cancel.clone(),
         });
 
-        let manager_writer = manager.clone();
-        // Writer Task
+        let alive_writer = alive.clone();
+        let cancel_writer = cancel.clone();
+        // Writer Task (does NOT capture Arc<SessionManager> so SessionManager can drop cleanly)
         tokio::spawn(async move {
             let mut write_buf = BytesMut::with_capacity(65536);
-            while let Some(frame) = rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = cancel_writer.cancelled() => break,
+                    f = rx.recv() => match f {
+                        Some(f) => f,
+                        None => break,
+                    },
+                };
                 encode_frame_header(
                     frame.cmd,
                     frame.stream_id,
@@ -105,12 +127,13 @@ impl Session {
                     write_buf.clear();
                 }
             }
-            manager_writer.alive.store(false, Ordering::Relaxed);
+            alive_writer.store(false, Ordering::Relaxed);
+            cancel_writer.cancel();
         });
 
-        let manager_clone = manager.clone();
-
-        // Reader Task (Multiplexing Router - Lockless)
+        let alive_reader = alive.clone();
+        let cancel_reader = cancel.clone();
+        // Reader Task (Multiplexing Router - Lockless; no Arc<SessionManager> cycle)
         tokio::spawn(async move {
             let mut read_buf = BytesMut::with_capacity(65536);
             let mut streams = FxHashMap::default();
@@ -129,6 +152,7 @@ impl Session {
 
                 tokio::select! {
                     biased;
+                    _ = cancel_reader.cancelled() => break,
                     msg = ctrl_rx.recv() => {
                         match msg {
                             Some(Control::AddStream(id, tx)) => {
@@ -144,6 +168,18 @@ impl Session {
                         match res {
                             Ok(0) => break, // EOF
                             Ok(_) => {
+                                // Drain pending AddStream/RemoveStream before dispatching frames
+                                // so a fast CMD_PSH cannot race ahead of Control::AddStream.
+                                while let Ok(msg) = ctrl_rx.try_recv() {
+                                    match msg {
+                                        Control::AddStream(id, tx) => {
+                                            streams.insert(id, tx);
+                                        }
+                                        Control::RemoveStream(id) => {
+                                            streams.remove(&id);
+                                        }
+                                    }
+                                }
                                 // Parse as many frames as possible
                                 while let Some(frame) = parse_frame(&mut read_buf) {
                                     match frame.cmd {
@@ -164,7 +200,8 @@ impl Session {
                                                 String::from_utf8_lossy(&frame.data)
                                             );
                                             // Fatal, close session
-                                            manager_clone.alive.store(false, Ordering::Relaxed);
+                                            alive_reader.store(false, Ordering::Relaxed);
+                                            cancel_reader.cancel();
                                             return;
                                         }
                                         CMD_SYNACK => {
@@ -188,7 +225,8 @@ impl Session {
                     }
                 }
             }
-            manager_clone.alive.store(false, Ordering::Relaxed);
+            alive_reader.store(false, Ordering::Relaxed);
+            cancel_reader.cancel();
         });
 
         Ok(Self { manager })
@@ -209,7 +247,7 @@ impl Session {
 }
 
 impl SessionManager {
-    pub async fn remove_stream(&self, stream_id: u32) {
+    pub fn remove_stream(&self, stream_id: u32) {
         let _ = self.ctrl_tx.send(Control::RemoveStream(stream_id));
     }
 }

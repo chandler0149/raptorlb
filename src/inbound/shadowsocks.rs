@@ -23,7 +23,9 @@ pub(super) async fn run_shadowsocks_udp(
     password: String,
     method: CipherKind,
     pool: BackendPool,
+    local_filter_manager: Option<Arc<crate::filter::FilterManager>>,
     route_idx: Option<usize>,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let listen_socket: SocketAddr = listen_addr.parse().map_err(|_| {
         anyhow::anyhow!(
@@ -44,13 +46,22 @@ pub(super) async fn run_shadowsocks_udp(
     let backend_map: Arc<DashMap<(SocketAddr, TargetAddr), Arc<crate::udp::UdpBackendSession>>> =
         Arc::new(DashMap::new());
 
+    const UDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let mut buf = vec![0u8; 65536];
     loop {
-        let (len, client_addr, target_addr, _) = match udp_listener.recv_from(&mut buf).await {
-            Ok(res) => res,
-            Err(e) => {
-                tracing::debug!("Shadowsocks UDP recv error: {}", e);
-                continue;
+        let (len, client_addr, target_addr, _) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::debug!(listen = %listen_addr, "Shadowsocks UDP inbound listener stopped");
+                backend_map.clear();
+                return Ok(());
+            }
+            res = udp_listener.recv_from(&mut buf) => match res {
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::debug!("Shadowsocks UDP recv error: {}", e);
+                    continue;
+                }
             }
         };
 
@@ -60,6 +71,16 @@ pub(super) async fn run_shadowsocks_udp(
                 TargetAddr::Domain(host, port)
             }
         };
+
+        let is_blocked = if let Some(ref m) = local_filter_manager {
+            m.is_blocked(&target)
+        } else {
+            pool.filter_manager.is_blocked(&target)
+        };
+        if is_blocked {
+            tracing::debug!(target = %target, "Shadowsocks UDP packet blocked by filter");
+            continue;
+        }
 
         let key = (client_addr, target.clone());
         let session = if let Some(session) = backend_map.get(&key) {
@@ -73,30 +94,41 @@ pub(super) async fn run_shadowsocks_udp(
                     let session_clone = session.clone();
                     let inbound_clone = udp_listener.clone();
                     let target_clone = target.clone();
+                    let map_clone = backend_map.clone();
+                    let key_clone = key.clone();
+                    let reader_cancel = cancel.clone();
 
                     tokio::spawn(async move {
                         let mut back_buf = vec![0u8; 65536];
+                        let ss_addr = match &target_clone {
+                            TargetAddr::Ip(sa) => {
+                                shadowsocks::relay::socks5::Address::SocketAddress(*sa)
+                            }
+                            TargetAddr::Domain(host, port) => {
+                                shadowsocks::relay::socks5::Address::DomainNameAddress(
+                                    host.clone(),
+                                    *port,
+                                )
+                            }
+                        };
                         loop {
-                            match session_clone.recv_from(&mut back_buf).await {
-                                Ok((n, _)) => {
-                                    let ss_addr = match &target_clone {
-                                        TargetAddr::Ip(sa) => {
-                                            shadowsocks::relay::socks5::Address::SocketAddress(*sa)
-                                        }
-                                        TargetAddr::Domain(host, port) => {
-                                            shadowsocks::relay::socks5::Address::DomainNameAddress(
-                                                host.clone(),
-                                                *port,
-                                            )
-                                        }
-                                    };
-                                    let _ = inbound_clone
-                                        .send_to(client_addr, &ss_addr, &back_buf[..n])
-                                        .await;
+                            tokio::select! {
+                                biased;
+                                _ = reader_cancel.cancelled() => break,
+                                recv_res = tokio::time::timeout(
+                                    UDP_IDLE_TIMEOUT,
+                                    session_clone.recv_from(&mut back_buf),
+                                ) => match recv_res {
+                                    Ok(Ok((n, _))) => {
+                                        let _ = inbound_clone
+                                            .send_to(client_addr, &ss_addr, &back_buf[..n])
+                                            .await;
+                                    }
+                                    _ => break,
                                 }
-                                Err(_) => break,
                             }
                         }
+                        map_clone.remove(&key_clone);
                     });
 
                     session

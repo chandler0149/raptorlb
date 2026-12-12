@@ -33,7 +33,20 @@ pub struct BackendStatus {
     pub last_handshake_latency: Option<Duration>,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
+    pub total_checks: u64,
+    pub successful_checks: u64,
     pub history: VecDeque<HealthCheckResult>,
+}
+
+impl BackendStatus {
+    /// Compute cumulative health rate (`successful_checks / total_checks`), or `None` if no checks have run.
+    pub fn health_rate(&self) -> Option<f64> {
+        if self.total_checks == 0 {
+            None
+        } else {
+            Some(self.successful_checks as f64 / self.total_checks as f64)
+        }
+    }
 }
 
 impl Default for BackendStatus {
@@ -47,6 +60,8 @@ impl Default for BackendStatus {
             last_handshake_latency: None,
             consecutive_failures: 0,
             consecutive_successes: 0,
+            total_checks: 0,
+            successful_checks: 0,
             history: VecDeque::with_capacity(MAX_HISTORY),
         }
     }

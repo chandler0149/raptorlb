@@ -69,8 +69,14 @@ pub fn load_certs<'a>(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let file = File::open(path).with_context(|| format!("failed to open cert file {:?}", path))?;
     let mut reader = BufReader::new(file);
     let certs: Vec<CertificateDer<'static>> = certs(&mut reader)
-        .map(|c| c.unwrap().into_owned())
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to parse PEM certificates in {:?}", path))?
+        .into_iter()
+        .map(|c| c.into_owned())
         .collect();
+    if certs.is_empty() {
+        anyhow::bail!("no PEM certificates found in {:?}", path);
+    }
     Ok(certs)
 }
 
@@ -121,7 +127,7 @@ pub fn create_tls_acceptor(config: &crate::config::TlsServerConfig) -> Result<Tl
                 .with_single_cert(vec![rustls_cert], rustls_key)
                 .map_err(|e| anyhow::anyhow!("failed to set auto tls cert: {}", e))?;
 
-            server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
             Ok(TlsAcceptor::from(Arc::new(server_config)))
         }
@@ -140,7 +146,7 @@ pub fn create_tls_acceptor(config: &crate::config::TlsServerConfig) -> Result<Tl
                 .with_single_cert(certs, key)
                 .map_err(|e| anyhow::anyhow!("failed to set tls cert: {}", e))?;
 
-            server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
             Ok(TlsAcceptor::from(Arc::new(server_config)))
         }

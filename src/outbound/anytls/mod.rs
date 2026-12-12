@@ -105,7 +105,12 @@ pub async fn anytls_connect_fresh(
         let _ = tcp.set_nodelay(true);
         BackendStream::tcp(tcp)
     };
-    let tls_connector = info.tls_connector.as_ref().unwrap();
+    let tls_connector = info.tls_connector.as_ref().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("AnyTLS backend '{}' requires a `tls` configuration", info.name),
+        )
+    })?;
     let domain_pki = match &info.tls_server_name {
         Some(sni) => sni.clone(),
         None => {
@@ -117,20 +122,27 @@ pub async fn anytls_connect_fresh(
     };
 
     tracing::debug!("anytls_connect_fresh: starting tls connect");
-    let tls = tls_connector
-        .connect(domain_pki, stream)
-        .await
-        .map_err(|e| {
-            tracing::error!("anytls_connect_fresh tls error: {:?}", e);
-            e
-        })?;
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tls_connector.connect(domain_pki, stream),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "AnyTLS TLS handshake timed out"))?
+    .map_err(|e| {
+        tracing::error!("anytls_connect_fresh tls error: {:?}", e);
+        e
+    })?;
     tracing::debug!("anytls_connect_fresh: tls connect ok, starting session connect");
-    let session = session::Session::connect(manager.password(), tls)
-        .await
-        .map_err(|e| {
-            tracing::error!("anytls_connect_fresh session connect error: {:?}", e);
-            e
-        })?;
+    let session = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session::Session::connect(manager.password(), tls),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "AnyTLS session handshake timed out"))?
+    .map_err(|e| {
+        tracing::error!("anytls_connect_fresh session connect error: {:?}", e);
+        e
+    })?;
     tracing::debug!("anytls_connect_fresh: session connect ok");
     let session_arc = Arc::new(session);
     manager.add_session(session_arc.clone()).await;

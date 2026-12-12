@@ -21,6 +21,9 @@ pub struct BackendStatusView {
     pub handshake_latency_ms: Option<u64>,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
+    pub total_checks: u64,
+    pub successful_checks: u64,
+    pub health_rate: Option<f64>,
     pub history: Vec<HealthCheckResult>,
     // Traffic stats
     pub bytes_up: u64,
@@ -66,6 +69,7 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
 
         let status = e.status.lock();
         let handshake_latency_ms = status.last_handshake_latency.map(|d| d.as_millis() as u64);
+        let health_rate = status.health_rate();
 
         views.push(BackendStatusView {
             name: e.info.name.clone(),
@@ -75,6 +79,9 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
             last_latency_ms: status.last_latency.map(|d| d.as_millis() as u64),
             consecutive_failures: status.consecutive_failures,
             consecutive_successes: status.consecutive_successes,
+            total_checks: status.total_checks,
+            successful_checks: status.successful_checks,
+            health_rate,
             history: status.history.iter().cloned().collect(),
             bytes_up: e.traffic.bytes_up.load(Ordering::Relaxed),
             bytes_down: e.traffic.bytes_down.load(Ordering::Relaxed),

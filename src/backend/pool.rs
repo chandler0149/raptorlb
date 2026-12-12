@@ -37,6 +37,8 @@ pub struct BackendEntry {
     /// Pre-authenticated connection pool.
     /// `flume::Receiver` is Clone + Send + Sync, so no Mutex is needed.
     pub pool_rx: flume::Receiver<BackendStream>,
+    /// Wakes `refill_pool_task` when a pooled connection is consumed.
+    pub refill_notify: Arc<tokio::sync::Notify>,
     /// Cancels this entry's `refill_pool_task` when the backend is removed.
     pub cancel: CancellationToken,
     pub rt_chg_signal: tokio::sync::watch::Receiver<u64>,
@@ -56,6 +58,7 @@ pub struct PooledConn {
 #[derive(Debug)]
 pub struct BackendHotPath {
     pub pool_rx: flume::Receiver<BackendStream>,
+    pub refill_notify: Arc<tokio::sync::Notify>,
     pub traffic: Arc<TrafficCounters>,
     pub status: Arc<parking_lot::Mutex<BackendStatus>>,
     pub info_name: Arc<str>,
@@ -166,6 +169,7 @@ impl BackendPool {
             let info_arc = Arc::new(info);
             let cancel = CancellationToken::new();
             let (tx, rx) = flume::bounded(info_arc.pool_size.max(1));
+            let refill_notify = Arc::new(tokio::sync::Notify::new());
             let initial_enabled = persisted_states
                 .get(&info_arc.name)
                 .copied()
@@ -180,11 +184,12 @@ impl BackendPool {
                 status: Arc::new(parking_lot::Mutex::new(status)),
                 traffic: traffic.clone(),
                 pool_rx: rx.clone(),
+                refill_notify: refill_notify.clone(),
                 cancel: cancel.clone(),
                 rt_chg_signal: rt_chg_signal.clone(),
             };
             entries.push(entry);
-            pending_refills.push(((*info_arc).clone(), tx, rx, cancel));
+            pending_refills.push(((*info_arc).clone(), tx, rx, refill_notify, cancel));
         }
 
         let mut dynamic_group_configs = group_configs.to_vec();
@@ -209,6 +214,7 @@ impl BackendPool {
             .iter()
             .map(|e| BackendHotPath {
                 pool_rx: e.pool_rx.clone(),
+                refill_notify: e.refill_notify.clone(),
                 traffic: Arc::clone(&e.traffic),
                 status: Arc::clone(&e.status),
                 info_name: Arc::from(e.info.name.as_str()),
@@ -265,11 +271,12 @@ impl BackendPool {
 
         // Spawn refill tasks after BackendPool is fully constructed so `via` backends
         // can pre-warm pooled connections through their configured backend/group.
-        for (info, tx, rx, cancel) in pending_refills {
+        for (info, tx, rx, notify, cancel) in pending_refills {
             ancillary_handle.spawn(refill_pool_task(
                 info,
                 tx,
                 rx,
+                notify,
                 cancel,
                 rt_chg_signal.clone(),
                 pool.clone(),
@@ -364,18 +371,23 @@ impl BackendPool {
             }
         }
 
-        let mut new_entries: Vec<BackendEntry> = Vec::with_capacity(new_configs.len());
-        let mut pending_refills = Vec::new();
-        let mut added = 0usize;
-        let mut kept = 0usize;
-
+        // Parse and validate ALL BackendInfo objects before mutating `guard.entries`
+        // so a parsing error on backend `k` never leaves the live pool partially mutated.
+        let mut parsed_new_infos = Vec::with_capacity(new_configs.len());
         for (i, cfg) in new_configs.iter().enumerate() {
             let mut new_info = BackendInfo::from_config(cfg, i, global_bind_interface)?;
             if let Some(ref via_name) = new_info.via {
                 new_info.via_route_idx = updated_route_map.get(via_name).copied();
             }
-            let new_info_arc = Arc::new(new_info);
+            parsed_new_infos.push(Arc::new(new_info));
+        }
 
+        let mut new_entries: Vec<BackendEntry> = Vec::with_capacity(parsed_new_infos.len());
+        let mut pending_refills = Vec::new();
+        let mut added = 0usize;
+        let mut kept = 0usize;
+
+        for new_info_arc in parsed_new_infos {
             // Look for a matching existing entry (same endpoint + name).
             let existing_pos = guard.entries.iter().position(|e| {
                 e.info.name == new_info_arc.name
@@ -387,10 +399,17 @@ impl BackendPool {
                 // We swap it out of the vec to move it into new_entries.
                 let mut entry = guard.entries.swap_remove(pos);
 
-                let creds_or_pool_changed = entry.info.username != new_info_arc.username
+                let transport_or_pool_changed = entry.info.username != new_info_arc.username
                     || entry.info.password != new_info_arc.password
                     || entry.info.pool_size != new_info_arc.pool_size
-                    || entry.info.via != new_info_arc.via;
+                    || entry.info.via != new_info_arc.via
+                    || entry.info.bind_interface != new_info_arc.bind_interface
+                    || entry.info.server_name != new_info_arc.server_name
+                    || entry.info.tls_connector.is_some() != new_info_arc.tls_connector.is_some()
+                    || entry.info.tcp_congestion != new_info_arc.tcp_congestion
+                    || entry.info.is_shadowsocks() != new_info_arc.is_shadowsocks()
+                    || entry.info.is_anytls() != new_info_arc.is_anytls()
+                    || entry.info.is_direct() != new_info_arc.is_direct();
 
                 if let Some(new_enabled) = new_info_arc.enabled {
                     entry.status.lock().enabled = new_enabled;
@@ -398,21 +417,24 @@ impl BackendPool {
 
                 entry.info = Arc::clone(&new_info_arc);
 
-                if creds_or_pool_changed {
+                if transport_or_pool_changed {
                     // Cancel old refill task
                     entry.cancel.cancel();
 
-                    // Create fresh cancel token and channel
+                    // Create fresh cancel token, notify, and channel
                     let new_cancel = CancellationToken::new();
                     let (tx, rx) = flume::bounded(new_info_arc.pool_size.max(1));
+                    let new_notify = Arc::new(tokio::sync::Notify::new());
 
                     entry.pool_rx = rx.clone();
+                    entry.refill_notify = new_notify.clone();
                     entry.cancel = new_cancel.clone();
 
                     pending_refills.push((
                         (*new_info_arc).clone(),
                         tx,
                         rx,
+                        new_notify,
                         new_cancel,
                         entry.rt_chg_signal.clone(),
                     ));
@@ -424,6 +446,7 @@ impl BackendPool {
                 // Brand-new backend.
                 let cancel = CancellationToken::new();
                 let (tx, rx) = flume::bounded(new_info_arc.pool_size.max(1));
+                let refill_notify = Arc::new(tokio::sync::Notify::new());
 
                 let initial_enabled = persisted_states
                     .get(&new_info_arc.name)
@@ -439,6 +462,7 @@ impl BackendPool {
                     status: Arc::new(parking_lot::Mutex::new(status)),
                     traffic: traffic.clone(),
                     pool_rx: rx.clone(),
+                    refill_notify: refill_notify.clone(),
                     cancel: cancel.clone(),
                     rt_chg_signal: self.rt_chg_signal.clone(),
                 };
@@ -447,6 +471,7 @@ impl BackendPool {
                     (*new_info_arc).clone(),
                     tx,
                     rx,
+                    refill_notify,
                     cancel,
                     self.rt_chg_signal.clone(),
                 ));
@@ -482,6 +507,7 @@ impl BackendPool {
             .iter()
             .map(|e| BackendHotPath {
                 pool_rx: e.pool_rx.clone(),
+                refill_notify: e.refill_notify.clone(),
                 traffic: Arc::clone(&e.traffic),
                 status: Arc::clone(&e.status),
                 info_name: Arc::from(e.info.name.as_str()),
@@ -516,11 +542,12 @@ impl BackendPool {
         guard.failover_order = failover_order;
 
         // Spawn refill tasks after route_map, route_caches, and hot_paths are updated.
-        for (info, tx, rx, cancel, rt_sig) in pending_refills {
+        for (info, tx, rx, notify, cancel, rt_sig) in pending_refills {
             self.ancillary_handle.spawn(refill_pool_task(
                 info,
                 tx,
                 rx,
+                notify,
                 cancel,
                 rt_sig,
                 self.clone(),
@@ -540,9 +567,15 @@ impl BackendPool {
     /// Returns `None` only if `index` is out of bounds (never happens in practice).
     pub fn get_pooled_connection(&self, index: usize) -> Option<PooledConn> {
         let hot_paths = self.hot_paths.load();
-        hot_paths.get(index).map(|hp| PooledConn {
-            stream: hp.pool_rx.try_recv().ok(),
-            traffic: Arc::clone(&hp.traffic),
+        hot_paths.get(index).map(|hp| {
+            let stream = hp.pool_rx.try_recv().ok();
+            if stream.is_some() {
+                hp.refill_notify.notify_one();
+            }
+            PooledConn {
+                stream,
+                traffic: Arc::clone(&hp.traffic),
+            }
         })
     }
 
@@ -603,6 +636,38 @@ impl BackendPool {
         self.cached.load_full()
     }
 
+    /// Mark a backend as healthy only if `index` still refers to `expected_name` (prevents stale reload indices).
+    pub fn mark_healthy_checked(
+        &self,
+        index: usize,
+        expected_name: &str,
+        latency: Duration,
+        handshake_latency: Option<Duration>,
+    ) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            if hp.info_name.as_ref() != expected_name {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.mark_healthy(index, latency, handshake_latency);
+    }
+
+    /// Mark a backend as unhealthy only if `index` still refers to `expected_name` (prevents stale reload indices).
+    pub fn mark_unhealthy_checked(&self, index: usize, expected_name: &str, error: &str) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            if hp.info_name.as_ref() != expected_name {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.mark_unhealthy(index, error);
+    }
+
     /// Mark a backend as healthy with measured latency.
     ///
     /// Lock-free: accesses status via the `hot_paths` ArcSwap, avoiding the async RwLock.
@@ -622,6 +687,8 @@ impl BackendPool {
                 status.last_handshake_latency = handshake_latency;
             }
             status.consecutive_successes += 1;
+            status.total_checks += 1;
+            status.successful_checks += 1;
             if status.consecutive_successes >= hp.recover_threshold {
                 if was_unhealthy {
                     if let Some(tx) = &hp.hook_tx {
@@ -666,6 +733,7 @@ impl BackendPool {
             // status.healthy will be set to false only if unhealthy_threshold is reached
             status.last_check = Some(Instant::now());
             status.consecutive_failures += 1;
+            status.total_checks += 1;
             if status.consecutive_failures >= hp.unhealthy_threshold {
                 if was_healthy {
                     if let Some(tx) = &hp.hook_tx {
@@ -1542,5 +1610,28 @@ mod tests {
         // Both trampoline-b and exit-a MUST have been traversed!
         assert!(hop_b_hits.load(Ordering::SeqCst) >= 1);
         assert!(hop_a_hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_backend_health_rate_calculation() {
+        let b1 = make_cfg("127.0.0.1:8081", "b1");
+        let pool = new_test_pool(&[b1], &[], None, None).unwrap();
+
+        // Initially 0 checks -> health_rate is None
+        let views = pool.status_views().await;
+        assert_eq!(views[0].total_checks, 0);
+        assert_eq!(views[0].successful_checks, 0);
+        assert_eq!(views[0].health_rate, None);
+
+        // 3 successes + 1 failure => 3 / 4 = 0.75
+        pool.mark_healthy(0, Duration::from_millis(25), None);
+        pool.mark_healthy(0, Duration::from_millis(30), None);
+        pool.mark_unhealthy(0, "timeout");
+        pool.mark_healthy(0, Duration::from_millis(20), None);
+
+        let views = pool.status_views().await;
+        assert_eq!(views[0].total_checks, 4);
+        assert_eq!(views[0].successful_checks, 3);
+        assert!((views[0].health_rate.unwrap() - 0.75).abs() < 1e-9);
     }
 }

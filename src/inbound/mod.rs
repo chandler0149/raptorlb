@@ -307,8 +307,7 @@ pub enum PrebuiltInboundHandler {
         stats: Arc<crate::backend::InboundStats>,
         local_filter: Option<Arc<crate::filter::FilterManager>>,
         tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
-        username: Option<Arc<String>>,
-        password: Option<Arc<String>>,
+        auth: http::PrebuiltHttpAuth,
         route_idx: Option<usize>,
     },
     Mtproto {
@@ -422,12 +421,12 @@ impl PrebuiltInboundHandler {
                     .map(crate::tls::create_tls_acceptor)
                     .transpose()?;
                 let route_idx = route.as_ref().and_then(|r| pool.get_route_index(r));
+                let auth = http::PrebuiltHttpAuth::new(username.clone(), password.clone());
                 Ok(Self::Http {
                     stats,
                     local_filter,
                     tls_acceptor,
-                    username: username.clone().map(Arc::new),
-                    password: password.clone().map(Arc::new),
+                    auth,
                     route_idx,
                 })
             }
@@ -539,8 +538,7 @@ impl PrebuiltInboundHandler {
                 stats,
                 local_filter,
                 tls_acceptor,
-                username,
-                password,
+                auth,
                 route_idx,
             } => {
                 http::serve_http_stream_prebuilt(
@@ -550,8 +548,7 @@ impl PrebuiltInboundHandler {
                     Arc::clone(stats),
                     local_filter.clone(),
                     tls_acceptor.clone(),
-                    username.clone(),
-                    password.clone(),
+                    auth.clone(),
                     *route_idx,
                 )
                 .await
@@ -590,6 +587,7 @@ pub async fn run_prebuilt_inbound(
     tracing::info!(listen = %listen_addr, kind = label, "Inbound listener started");
 
     if let PrebuiltInboundHandler::Shadowsocks {
+        local_filter,
         state,
         route_idx,
         udp_enabled: true,
@@ -600,14 +598,18 @@ pub async fn run_prebuilt_inbound(
         let password_clone = state.password.to_string();
         let method = state.method;
         let pool_clone = pool.clone();
+        let local_filter_clone = local_filter.clone();
         let route_idx = *route_idx;
+        let udp_cancel = cancel.clone();
         tokio::spawn(async move {
             if let Err(e) = shadowsocks::run_shadowsocks_udp(
                 listen_addr_clone,
                 password_clone,
                 method,
                 pool_clone,
+                local_filter_clone,
                 route_idx,
+                udp_cancel,
             )
             .await
             {

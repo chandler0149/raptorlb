@@ -437,39 +437,86 @@ async fn run_frpc_session(
     }
 
     let ctrl_wr = Arc::new(Mutex::new(ctrl_wr_inner));
+    let session_cancel = CancellationToken::new();
+    let last_pong_ts = Arc::new(std::sync::atomic::AtomicU64::new(
+        current_unix_timestamp() as u64,
+    ));
 
-    let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
-    heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    heartbeat_interval.tick().await;
+    // Spawn heartbeat in its own task so `read_frp_raw_msg` (which is not cancel-safe
+    // over the stateful AES-128-CFB stream) is never interrupted by heartbeat ticks.
+    let hb_cancel = session_cancel.clone();
+    let hb_outer_cancel = cancel.clone();
+    let hb_ctrl_wr = ctrl_wr.clone();
+    let hb_connector = connector.clone();
+    let hb_key = server_cfg.key.clone();
+    let hb_last_pong = last_pong_ts.clone();
+    let hb_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
+    let hb_err_clone = hb_err.clone();
+    let hb_handle = tokio::spawn(async move {
+        let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
+        heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat_interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = hb_cancel.cancelled() => break,
+                _ = hb_outer_cancel.cancelled() => break,
+                _ = heartbeat_interval.tick() => {
+                    let now = current_unix_timestamp() as u64;
+                    let last = hb_last_pong.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) > 90 {
+                        *hb_err_clone.lock() = Some("frps heartbeat Pong timed out (>90s)".to_string());
+                        hb_cancel.cancel();
+                        break;
+                    }
+                    if let FrpcConnector::Yamux(ref sess) = *hb_connector {
+                        if !sess.is_alive() {
+                            *hb_err_clone.lock() = Some("yamux session closed".to_string());
+                            hb_cancel.cancel();
+                            break;
+                        }
+                        sess.send_ping();
+                    }
+                    let ts = now as i64;
+                    let pk = compute_auth_key(hb_key.as_deref(), ts);
+                    let ping = PingMsg {
+                        privilege_key: pk,
+                        timestamp: ts,
+                    };
+                    let mut wr = hb_ctrl_wr.lock().await;
+                    if let Err(e) = write_frp_msg(&mut *wr, MSG_TYPE_PING, &ping).await {
+                        *hb_err_clone.lock() = Some(format!("failed to send Ping: {}", e));
+                        hb_cancel.cancel();
+                        break;
+                    }
+                }
+            }
+        }
+    });
 
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                session_cancel.cancel();
+                hb_handle.abort();
                 conn_pool.shutdown();
                 return Ok(());
             }
-            _ = heartbeat_interval.tick() => {
-                if let FrpcConnector::Yamux(ref sess) = *connector {
-                    if !sess.is_alive() {
-                        conn_pool.shutdown();
-                        anyhow::bail!("yamux session closed");
-                    }
-                    sess.send_ping();
-                }
-                let ts = current_unix_timestamp();
-                let pk = compute_auth_key(server_cfg.key.as_deref(), ts);
-                let ping = PingMsg {
-                    privilege_key: pk,
-                    timestamp: ts,
-                };
-                let mut wr = ctrl_wr.lock().await;
-                write_frp_msg(&mut *wr, MSG_TYPE_PING, &ping).await?;
+            _ = session_cancel.cancelled() => {
+                conn_pool.shutdown();
+                let reason = hb_err
+                    .lock()
+                    .take()
+                    .unwrap_or_else(|| "frpc session cancelled".to_string());
+                anyhow::bail!("{}", reason);
             }
             msg_res = read_frp_raw_msg(&mut ctrl_rd) => {
                 let (msg_type, payload) = match msg_res {
                     Ok(v) => v,
                     Err(e) => {
+                        session_cancel.cancel();
+                        hb_handle.abort();
                         conn_pool.shutdown();
                         return Err(e);
                     }
@@ -544,8 +591,11 @@ async fn run_frpc_session(
                         }
                     }
                     MSG_TYPE_PONG => {
+                        last_pong_ts.store(current_unix_timestamp() as u64, Ordering::Relaxed);
                         let pong: PongMsg = serde_json::from_slice(&payload).unwrap_or_default();
                         if !pong.error.is_empty() {
+                            session_cancel.cancel();
+                            hb_handle.abort();
                             conn_pool.shutdown();
                             anyhow::bail!("frps Pong error: {}", pong.error);
                         }
@@ -581,10 +631,12 @@ async fn handle_work_connection(
         privilege_key,
         timestamp: ts,
     };
-    write_frp_msg(&mut work_stream, MSG_TYPE_NEW_WORK_CONN, &new_work_msg).await?;
-
-    // Wait for StartWorkConn from frps
-    let (msg_type, payload) = read_frp_raw_msg(&mut work_stream).await?;
+    let (msg_type, payload) = tokio::time::timeout(Duration::from_secs(15), async {
+        write_frp_msg(&mut work_stream, MSG_TYPE_NEW_WORK_CONN, &new_work_msg).await?;
+        read_frp_raw_msg(&mut work_stream).await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("frpc work connection handshake timed out"))??;
     if msg_type != MSG_TYPE_START_WORK_CONN {
         anyhow::bail!(
             "expected StartWorkConn ('s') on work connection, got 0x{:02x}",

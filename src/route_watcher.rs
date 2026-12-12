@@ -30,7 +30,18 @@ pub fn start_route_watcher(
             let mut last_send = std::time::Instant::now() - std::time::Duration::from_secs(1);
             loop {
                 let n = libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0);
-                if n <= 0 {
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINTR) | Some(libc::ENOBUFS) | Some(libc::EAGAIN)
+                    ) {
+                        continue;
+                    }
+                    libc::close(fd);
+                    break;
+                }
+                if n == 0 {
                     libc::close(fd);
                     break;
                 }
@@ -38,7 +49,9 @@ pub fn start_route_watcher(
                 let mut changed = false;
                 let mut offset = 0;
                 while offset + std::mem::size_of::<libc::nlmsghdr>() <= n as usize {
-                    let nlh = &*(buf.as_ptr().add(offset) as *const libc::nlmsghdr);
+                    let nlh = std::ptr::read_unaligned(
+                        buf.as_ptr().add(offset) as *const libc::nlmsghdr,
+                    );
                     if nlh.nlmsg_len < std::mem::size_of::<libc::nlmsghdr>() as u32 {
                         break;
                     }
@@ -118,7 +131,18 @@ pub fn start_route_watcher(
         let mut last_send = std::time::Instant::now() - std::time::Duration::from_secs(1);
         loop {
             let n = libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0);
-            if n <= 0 {
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINTR) | Some(libc::ENOBUFS) | Some(libc::EAGAIN)
+                ) {
+                    continue;
+                }
+                libc::close(fd);
+                break;
+            }
+            if n == 0 {
                 libc::close(fd);
                 break;
             }

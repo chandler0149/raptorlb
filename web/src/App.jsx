@@ -447,6 +447,26 @@ function App() {
             </span>
           </div>
           <div className="metric">
+            <span className="metric-label">Health Rate</span>
+            <span
+              className="metric-value"
+              style={{
+                color:
+                  b.health_rate == null
+                    ? 'var(--text-secondary)'
+                    : b.health_rate >= 0.9
+                      ? 'var(--accent-green)'
+                      : b.health_rate >= 0.5
+                        ? 'var(--accent-yellow, #ffa726)'
+                        : 'var(--accent-red)',
+              }}
+            >
+              {b.health_rate != null
+                ? `${(b.health_rate * 100).toFixed(1)}% (${b.successful_checks ?? 0}/${b.total_checks ?? 0})`
+                : '—'}
+            </span>
+          </div>
+          <div className="metric">
             <span className="metric-label">Failures</span>
             <span className="metric-value" style={{ color: b.consecutive_failures > 0 ? 'var(--accent-red)' : 'var(--accent-green)' }}>
               {b.consecutive_failures}

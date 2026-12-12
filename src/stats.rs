@@ -39,9 +39,21 @@ pub struct ClientStatsView {
     pub rx_bytes: u64,
 }
 
+const CLIENT_STATS_HIGH_WATERMARK: usize = 4096;
+const CLIENT_STATS_PRUNE_TARGET: usize = 2048;
+
+struct PruningResetGuard(Arc<AtomicBool>);
+impl Drop for PruningResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientStatsManager {
     map: Arc<DashMap<ClientId, Arc<ClientStats>, FastBuildHasher>>,
+    approx_len: Arc<std::sync::atomic::AtomicUsize>,
+    is_pruning: Arc<AtomicBool>,
     /// Lock-free dedicated fast-path slot for all Unix domain socket connections.
     unix_stats: Arc<ClientStats>,
 }
@@ -50,6 +62,8 @@ impl ClientStatsManager {
     pub fn new() -> Self {
         Self {
             map: Arc::new(DashMap::with_hasher(FastBuildHasher::default())),
+            approx_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            is_pruning: Arc::new(AtomicBool::new(false)),
             unix_stats: Arc::new(ClientStats::default()),
         }
     }
@@ -62,10 +76,52 @@ impl ClientStatsManager {
         if let Some(stats) = self.map.get(id) {
             return stats.clone();
         }
-        self.map
+        if self.approx_len.load(Ordering::Relaxed) >= CLIENT_STATS_HIGH_WATERMARK
+            && !self.is_pruning.swap(true, Ordering::Acquire)
+        {
+            let this = self.clone();
+            std::thread::spawn(move || {
+                let _guard = PruningResetGuard(this.is_pruning.clone());
+                this.prune_to(CLIENT_STATS_PRUNE_TARGET);
+            });
+        }
+        let mut inserted = false;
+        let res = self
+            .map
             .entry(id.clone())
-            .or_insert_with(|| Arc::new(ClientStats::default()))
-            .clone()
+            .or_insert_with(|| {
+                inserted = true;
+                Arc::new(ClientStats::default())
+            })
+            .clone();
+        if inserted {
+            self.approx_len.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn prune_to(&self, limit: usize) {
+        let len = self.map.len();
+        if len <= limit {
+            self.approx_len.store(len, Ordering::Relaxed);
+            return;
+        }
+        let mut entries: Vec<_> = self
+            .map
+            .iter()
+            .map(|entry| {
+                let stats = entry.value();
+                let score = stats.tx_bytes.load(Ordering::Relaxed)
+                    + stats.rx_bytes.load(Ordering::Relaxed)
+                    + stats.total_connections.load(Ordering::Relaxed);
+                (entry.key().clone(), score)
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
+        for (client_id, _) in entries.into_iter().skip(limit) {
+            self.map.remove(&client_id);
+        }
+        self.approx_len.store(self.map.len(), Ordering::Relaxed);
     }
 
     pub fn get_views(&self) -> Vec<ClientStatsView> {
@@ -122,6 +178,7 @@ const DOMAIN_STATS_PRUNE_TARGET: usize = 256;
 #[derive(Clone)]
 pub struct DomainStatsManager {
     map: Arc<DashMap<String, Arc<DomainStats>, FastBuildHasher>>,
+    approx_len: Arc<std::sync::atomic::AtomicUsize>,
     is_pruning: Arc<AtomicBool>,
 }
 
@@ -132,6 +189,7 @@ impl DomainStatsManager {
                 DOMAIN_STATS_HIGH_WATERMARK,
                 FastBuildHasher::default(),
             )),
+            approx_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             is_pruning: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -141,25 +199,35 @@ impl DomainStatsManager {
             return stats.clone();
         }
 
-        if self.map.len() >= DOMAIN_STATS_HIGH_WATERMARK
+        if self.approx_len.load(Ordering::Relaxed) >= DOMAIN_STATS_HIGH_WATERMARK
             && !self.is_pruning.swap(true, Ordering::Acquire)
         {
             let this = self.clone();
-            // Offload shard iteration & sorting off the hot accept path when a background pool exists.
             std::thread::spawn(move || {
+                let _guard = PruningResetGuard(this.is_pruning.clone());
                 this.prune_to(DOMAIN_STATS_PRUNE_TARGET);
-                this.is_pruning.store(false, Ordering::Release);
             });
         }
 
-        self.map
+        let mut inserted = false;
+        let res = self
+            .map
             .entry(domain.to_string())
-            .or_insert_with(|| Arc::new(DomainStats::default()))
-            .clone()
+            .or_insert_with(|| {
+                inserted = true;
+                Arc::new(DomainStats::default())
+            })
+            .clone();
+        if inserted {
+            self.approx_len.fetch_add(1, Ordering::Relaxed);
+        }
+        res
     }
 
     fn prune_to(&self, limit: usize) {
-        if self.map.len() <= limit {
+        let len = self.map.len();
+        if len <= limit {
+            self.approx_len.store(len, Ordering::Relaxed);
             return;
         }
 
@@ -182,6 +250,7 @@ impl DomainStatsManager {
         for (domain, _) in entries.into_iter().skip(limit) {
             self.map.remove(&domain);
         }
+        self.approx_len.store(self.map.len(), Ordering::Relaxed);
     }
 
     pub fn increment_block(&self, domain: &str) {

@@ -228,24 +228,24 @@ where
     B: AsyncRead + AsyncWrite + Unpin + AsRawStreamRef,
 {
     #[cfg(target_os = "linux")]
-    if ZERO_COPY_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    if ZERO_COPY_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+        && client.as_raw_stream_ref().is_some()
+        && backend.as_raw_stream_ref().is_some()
+    {
         let pipes = client
             .take_preallocated_pipes()
             .or_else(|| backend.take_preallocated_pipes());
         if let (Some(stream_a), Some(stream_b)) =
             (client.as_raw_stream_ref(), backend.as_raw_stream_ref())
         {
-            if let Ok(res) = splice_bidirectional_with_pipes(
+            return splice_bidirectional_with_pipes(
                 stream_a,
                 stream_b,
                 pipes,
                 &up_counters,
                 &down_counters,
             )
-            .await
-            {
-                return Ok(res);
-            }
+            .await;
         }
     }
 
@@ -254,6 +254,7 @@ where
 
 struct TransferState<'a> {
     read_done: bool,
+    shutdown_done: bool,
     pos: usize,
     cap: usize,
     amt: u64,
@@ -282,6 +283,7 @@ impl<'a> TransferState<'a> {
 
         Self {
             read_done: false,
+            shutdown_done: false,
             pos: 0,
             cap: 0,
             amt: 0,
@@ -377,28 +379,42 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
-        let mut a_to_b_poll =
-            transfer_one_direction(cx, &mut this.a_to_b, &mut *this.a, &mut *this.b);
-        let mut b_to_a_poll =
-            transfer_one_direction(cx, &mut this.b_to_a, &mut *this.b, &mut *this.a);
+        let mut a_to_b_poll = if this.a_to_b.shutdown_done {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            transfer_one_direction(cx, &mut this.a_to_b, &mut *this.a, &mut *this.b)
+        };
+        let mut b_to_a_poll = if this.b_to_a.shutdown_done {
+            std::task::Poll::Ready(Ok(()))
+        } else {
+            transfer_one_direction(cx, &mut this.b_to_a, &mut *this.b, &mut *this.a)
+        };
 
-        // Half-close handling: if one direction is fully done, shutdown the write half on the receiving end.
-        if let std::task::Poll::Ready(Ok(())) = a_to_b_poll {
-            match std::pin::Pin::new(&mut *this.b).poll_shutdown(cx) {
-                std::task::Poll::Ready(Ok(())) => {}
-                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => {
-                    a_to_b_poll = std::task::Poll::Pending;
+        // Half-close handling: if one direction is fully done, shutdown the write half once.
+        if !this.a_to_b.shutdown_done {
+            if let std::task::Poll::Ready(Ok(())) = a_to_b_poll {
+                match std::pin::Pin::new(&mut *this.b).poll_shutdown(cx) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        this.a_to_b.shutdown_done = true;
+                    }
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => {
+                        a_to_b_poll = std::task::Poll::Pending;
+                    }
                 }
             }
         }
 
-        if let std::task::Poll::Ready(Ok(())) = b_to_a_poll {
-            match std::pin::Pin::new(&mut *this.a).poll_shutdown(cx) {
-                std::task::Poll::Ready(Ok(())) => {}
-                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => {
-                    b_to_a_poll = std::task::Poll::Pending;
+        if !this.b_to_a.shutdown_done {
+            if let std::task::Poll::Ready(Ok(())) = b_to_a_poll {
+                match std::pin::Pin::new(&mut *this.a).poll_shutdown(cx) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        this.b_to_a.shutdown_done = true;
+                    }
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => {
+                        b_to_a_poll = std::task::Poll::Pending;
+                    }
                 }
             }
         }
@@ -457,10 +473,35 @@ impl std::os::unix::io::AsRawFd for OwnedFd {
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct PreallocatedPipes {
-    pub pipe1_rd: OwnedFd,
-    pub pipe1_wr: OwnedFd,
-    pub pipe2_rd: OwnedFd,
-    pub pipe2_wr: OwnedFd,
+    pair1: Option<(OwnedFd, OwnedFd)>,
+    pair2: Option<(OwnedFd, OwnedFd)>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreallocatedPipes {
+    fn into_pairs(mut self) -> ((OwnedFd, OwnedFd), (OwnedFd, OwnedFd)) {
+        (
+            self.pair1.take().expect("pair1 present"),
+            self.pair2.take().expect("pair2 present"),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PreallocatedPipes {
+    fn drop(&mut self) {
+        // Unused preallocated pipes are guaranteed empty — recycle back into PIPE_POOL.
+        if let Some(pair) = self.pair1.take() {
+            if let Err(unpushed) = get_pipe_pool().push(pair) {
+                defer_drop(unpushed);
+            }
+        }
+        if let Some(pair) = self.pair2.take() {
+            if let Err(unpushed) = get_pipe_pool().push(pair) {
+                defer_drop(unpushed);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -475,13 +516,11 @@ fn acquire_pipe_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 #[cfg(target_os = "linux")]
 pub fn create_preallocated_pipes() -> Option<PreallocatedPipes> {
-    let (pipe1_rd, pipe1_wr) = acquire_pipe_pair().ok()?;
-    let (pipe2_rd, pipe2_wr) = acquire_pipe_pair().ok()?;
+    let pair1 = acquire_pipe_pair().ok()?;
+    let pair2 = acquire_pipe_pair().ok()?;
     Some(PreallocatedPipes {
-        pipe1_rd,
-        pipe1_wr,
-        pipe2_rd,
-        pipe2_wr,
+        pair1: Some(pair1),
+        pair2: Some(pair2),
     })
 }
 
@@ -616,6 +655,12 @@ async fn splice_one_way<'a>(
                 })
                 .await?;
             let n = res as usize;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "splice write returned 0 bytes",
+                ));
+            }
             written += n;
             total_bytes += n as u64;
             batch_counters.add(n as u64);
@@ -633,7 +678,10 @@ pub async fn splice_bidirectional_with_pipes<'a>(
     down_counters: &'a StackVec<'a, 4>,
 ) -> std::io::Result<(u64, u64)> {
     let (pipe1_rd, pipe1_wr, pipe2_rd, pipe2_wr) = match pipes {
-        Some(p) => (p.pipe1_rd, p.pipe1_wr, p.pipe2_rd, p.pipe2_wr),
+        Some(p) => {
+            let ((p1_rd, p1_wr), (p2_rd, p2_wr)) = p.into_pairs();
+            (p1_rd, p1_wr, p2_rd, p2_wr)
+        }
         None => {
             let (pipe1_rd, pipe1_wr) = acquire_pipe_pair()?;
             let (pipe2_rd, pipe2_wr) = acquire_pipe_pair()?;
@@ -644,8 +692,7 @@ pub async fn splice_bidirectional_with_pipes<'a>(
     let task_a_to_b = splice_one_way(stream_a, stream_b, pipe1_rd, pipe1_wr, up_counters);
     let task_b_to_a = splice_one_way(stream_b, stream_a, pipe2_rd, pipe2_wr, down_counters);
 
-    let (res_ab, res_ba) = tokio::join!(task_a_to_b, task_b_to_a);
-    Ok((res_ab?, res_ba?))
+    tokio::try_join!(task_a_to_b, task_b_to_a)
 }
 
 #[cfg(all(test, target_os = "linux"))]
