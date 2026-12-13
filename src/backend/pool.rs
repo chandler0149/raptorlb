@@ -37,6 +37,8 @@ pub struct BackendEntry {
     /// Pre-authenticated connection pool.
     /// `flume::Receiver` is Clone + Send + Sync, so no Mutex is needed.
     pub pool_rx: flume::Receiver<BackendStream>,
+    /// Wakes `refill_pool_task` when a pooled connection is consumed.
+    pub refill_notify: Arc<tokio::sync::Notify>,
     /// Cancels this entry's `refill_pool_task` when the backend is removed.
     pub cancel: CancellationToken,
     pub rt_chg_signal: tokio::sync::watch::Receiver<u64>,
@@ -56,6 +58,7 @@ pub struct PooledConn {
 #[derive(Debug)]
 pub struct BackendHotPath {
     pub pool_rx: flume::Receiver<BackendStream>,
+    pub refill_notify: Arc<tokio::sync::Notify>,
     pub traffic: Arc<TrafficCounters>,
     pub status: Arc<parking_lot::Mutex<BackendStatus>>,
     pub info_name: Arc<str>,
@@ -72,7 +75,7 @@ pub struct BackendHotPath {
 pub struct BackendPool {
     pub(super) inner: Arc<RwLock<BackendPoolInner>>,
     cached: Arc<ArcSwap<CachedCandidates>>,
-    route_map: Arc<HashMap<String, usize>>,
+    route_map: Arc<ArcSwap<HashMap<String, usize>>>,
     route_caches: Arc<ArcSwap<Vec<Arc<CachedCandidates>>>>,
     pub hot_paths: Arc<ArcSwap<Vec<BackendHotPath>>>,
     pub inbound_stats: Arc<parking_lot::Mutex<Vec<Arc<InboundStats>>>>,
@@ -82,6 +85,7 @@ pub struct BackendPool {
     pub ancillary_handle: tokio::runtime::Handle,
     pub client_manager: crate::stats::ClientStatsManager,
     pub domain_manager: crate::stats::DomainStatsManager,
+    pub conn_manager: crate::stats::ActiveConnectionManager,
     pub db_path: Option<String>,
 }
 
@@ -144,38 +148,49 @@ impl BackendPool {
             );
         }
 
+        let mut route_map_inner = HashMap::new();
+        for route in active_routes {
+            let next_idx = route_map_inner.len();
+            route_map_inner.entry(route).or_insert(next_idx);
+        }
+        for cfg in configs {
+            if let Some(ref via_name) = cfg.via {
+                let next_idx = route_map_inner.len();
+                route_map_inner.entry(via_name.clone()).or_insert(next_idx);
+            }
+        }
+
         let mut entries = Vec::with_capacity(configs.len());
+        let mut pending_refills = Vec::with_capacity(configs.len());
         for (i, cfg) in configs.iter().enumerate() {
-            let info = BackendInfo::from_config(cfg, i, global_bind_interface)?;
+            let mut info = BackendInfo::from_config(cfg, i, global_bind_interface)?;
+            if let Some(ref via_name) = info.via {
+                info.via_route_idx = route_map_inner.get(via_name).copied();
+            }
+            let info_arc = Arc::new(info);
             let cancel = CancellationToken::new();
-            let (tx, rx) = flume::bounded(info.pool_size.max(1));
+            let (tx, rx) = flume::bounded(info_arc.pool_size.max(1));
+            let refill_notify = Arc::new(tokio::sync::Notify::new());
             let initial_enabled = persisted_states
-                .get(&info.name)
+                .get(&info_arc.name)
                 .copied()
-                .unwrap_or_else(|| info.enabled.unwrap_or(true));
+                .unwrap_or_else(|| info_arc.enabled.unwrap_or(true));
 
             let mut status = BackendStatus::default();
             status.enabled = initial_enabled;
 
             let traffic = Arc::new(TrafficCounters::default());
             let entry = BackendEntry {
-                info: Arc::new(info.clone()),
+                info: Arc::clone(&info_arc),
                 status: Arc::new(parking_lot::Mutex::new(status)),
                 traffic: traffic.clone(),
                 pool_rx: rx.clone(),
+                refill_notify: refill_notify.clone(),
                 cancel: cancel.clone(),
                 rt_chg_signal: rt_chg_signal.clone(),
             };
             entries.push(entry);
-
-            // Spawn refill task for this backend.
-            ancillary_handle.spawn(refill_pool_task(
-                info,
-                tx,
-                rx,
-                cancel,
-                rt_chg_signal.clone(),
-            ));
+            pending_refills.push(((*info_arc).clone(), tx, rx, refill_notify, cancel));
         }
 
         let mut dynamic_group_configs = group_configs.to_vec();
@@ -200,6 +215,7 @@ impl BackendPool {
             .iter()
             .map(|e| BackendHotPath {
                 pool_rx: e.pool_rx.clone(),
+                refill_notify: e.refill_notify.clone(),
                 traffic: Arc::clone(&e.traffic),
                 status: Arc::clone(&e.status),
                 info_name: Arc::from(e.info.name.as_str()),
@@ -214,20 +230,24 @@ impl BackendPool {
 
         let filter_config = filter_config.clone();
 
-        let mut route_map = HashMap::new();
-        for (i, route) in active_routes.into_iter().enumerate() {
-            route_map.insert(route, i);
-        }
-        let route_map = Arc::new(route_map);
-        let route_caches = Arc::new(ArcSwap::from_pointee(vec![
+        let mut initial_route_caches = vec![
             Arc::new(CachedCandidates {
                 subgroups: Vec::new(),
                 unhealthy: vec![]
             });
-            route_map.len()
-        ]));
+            route_map_inner.len()
+        ];
+        for (name, &idx) in &route_map_inner {
+            let (subgroups, gu) = calculate_route_candidates(name, &entries, &groups);
+            initial_route_caches[idx] = Arc::new(CachedCandidates {
+                subgroups,
+                unhealthy: gu,
+            });
+        }
+        let route_map = Arc::new(ArcSwap::from_pointee(route_map_inner));
+        let route_caches = Arc::new(ArcSwap::from_pointee(initial_route_caches));
 
-        Ok(Self {
+        let pool = Self {
             inner: Arc::new(RwLock::new(BackendPoolInner {
                 entries,
                 groups,
@@ -239,16 +259,33 @@ impl BackendPool {
             hot_paths,
             inbound_stats: Arc::new(parking_lot::Mutex::new(Vec::new())),
             frpc_status: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            rt_chg_signal,
+            rt_chg_signal: rt_chg_signal.clone(),
             filter_manager: Arc::new(crate::filter::FilterManager::new(
                 &filter_config,
                 db_path.as_deref(),
             )),
-            ancillary_handle,
+            ancillary_handle: ancillary_handle.clone(),
             client_manager: crate::stats::ClientStatsManager::new(),
             domain_manager: crate::stats::DomainStatsManager::new(),
+            conn_manager: crate::stats::ActiveConnectionManager::new(),
             db_path,
-        })
+        };
+
+        // Spawn refill tasks after BackendPool is fully constructed so `via` backends
+        // can pre-warm pooled connections through their configured backend/group.
+        for (info, tx, rx, notify, cancel) in pending_refills {
+            ancillary_handle.spawn(refill_pool_task(
+                info,
+                tx,
+                rx,
+                notify,
+                cancel,
+                rt_chg_signal.clone(),
+                pool.clone(),
+            ));
+        }
+
+        Ok(pool)
     }
 
     /// Register a new inbound listener dynamically or return existing stats if already registered.
@@ -328,17 +365,35 @@ impl BackendPool {
 
         let mut guard = self.inner.write().await;
 
-        let mut new_entries: Vec<BackendEntry> = Vec::with_capacity(new_configs.len());
+        let mut updated_route_map = (**self.route_map.load()).clone();
+        for cfg in new_configs {
+            if let Some(ref via_name) = cfg.via {
+                let next_idx = updated_route_map.len();
+                updated_route_map.entry(via_name.clone()).or_insert(next_idx);
+            }
+        }
+
+        // Parse and validate ALL BackendInfo objects before mutating `guard.entries`
+        // so a parsing error on backend `k` never leaves the live pool partially mutated.
+        let mut parsed_new_infos = Vec::with_capacity(new_configs.len());
+        for (i, cfg) in new_configs.iter().enumerate() {
+            let mut new_info = BackendInfo::from_config(cfg, i, global_bind_interface)?;
+            if let Some(ref via_name) = new_info.via {
+                new_info.via_route_idx = updated_route_map.get(via_name).copied();
+            }
+            parsed_new_infos.push(Arc::new(new_info));
+        }
+
+        let mut new_entries: Vec<BackendEntry> = Vec::with_capacity(parsed_new_infos.len());
+        let mut pending_refills = Vec::new();
         let mut added = 0usize;
         let mut kept = 0usize;
 
-        for (i, cfg) in new_configs.iter().enumerate() {
-            let new_info = BackendInfo::from_config(cfg, i, global_bind_interface)?;
-
+        for new_info_arc in parsed_new_infos {
             // Look for a matching existing entry (same endpoint + name).
             let existing_pos = guard.entries.iter().position(|e| {
-                e.info.name == new_info.name
-                    && e.info.endpoint.display() == new_info.endpoint.display()
+                e.info.name == new_info_arc.name
+                    && e.info.endpoint.display() == new_info_arc.endpoint.display()
             });
 
             if let Some(pos) = existing_pos {
@@ -346,32 +401,42 @@ impl BackendPool {
                 // We swap it out of the vec to move it into new_entries.
                 let mut entry = guard.entries.swap_remove(pos);
 
-                let creds_or_pool_changed = entry.info.username != new_info.username
-                    || entry.info.password != new_info.password
-                    || entry.info.pool_size != new_info.pool_size;
+                let transport_or_pool_changed = entry.info.username != new_info_arc.username
+                    || entry.info.password != new_info_arc.password
+                    || entry.info.pool_size != new_info_arc.pool_size
+                    || entry.info.via != new_info_arc.via
+                    || entry.info.bind_interface != new_info_arc.bind_interface
+                    || entry.info.server_name != new_info_arc.server_name
+                    || entry.info.tls_connector.is_some() != new_info_arc.tls_connector.is_some()
+                    || entry.info.tcp_congestion != new_info_arc.tcp_congestion
+                    || entry.info.is_shadowsocks() != new_info_arc.is_shadowsocks()
+                    || entry.info.is_anytls() != new_info_arc.is_anytls()
+                    || entry.info.is_direct() != new_info_arc.is_direct();
 
-                if let Some(new_enabled) = new_info.enabled {
+                if let Some(new_enabled) = new_info_arc.enabled {
                     entry.status.lock().enabled = new_enabled;
                 }
 
-                entry.info = Arc::new(new_info.clone());
+                entry.info = Arc::clone(&new_info_arc);
 
-                if creds_or_pool_changed {
+                if transport_or_pool_changed {
                     // Cancel old refill task
                     entry.cancel.cancel();
 
-                    // Create fresh cancel token and channel
+                    // Create fresh cancel token, notify, and channel
                     let new_cancel = CancellationToken::new();
-                    let (tx, rx) = flume::bounded(new_info.pool_size.max(1));
+                    let (tx, rx) = flume::bounded(new_info_arc.pool_size.max(1));
+                    let new_notify = Arc::new(tokio::sync::Notify::new());
 
                     entry.pool_rx = rx.clone();
+                    entry.refill_notify = new_notify.clone();
                     entry.cancel = new_cancel.clone();
 
-                    // Spawn the new refill task with new configuration and channel
-                    self.ancillary_handle.spawn(refill_pool_task(
-                        new_info,
+                    pending_refills.push((
+                        (*new_info_arc).clone(),
                         tx,
                         rx,
+                        new_notify,
                         new_cancel,
                         entry.rt_chg_signal.clone(),
                     ));
@@ -382,30 +447,33 @@ impl BackendPool {
             } else {
                 // Brand-new backend.
                 let cancel = CancellationToken::new();
-                let (tx, rx) = flume::bounded(new_info.pool_size.max(1));
+                let (tx, rx) = flume::bounded(new_info_arc.pool_size.max(1));
+                let refill_notify = Arc::new(tokio::sync::Notify::new());
 
                 let initial_enabled = persisted_states
-                    .get(&new_info.name)
+                    .get(&new_info_arc.name)
                     .copied()
-                    .unwrap_or_else(|| new_info.enabled.unwrap_or(true));
+                    .unwrap_or_else(|| new_info_arc.enabled.unwrap_or(true));
 
                 let mut status = BackendStatus::default();
                 status.enabled = initial_enabled;
 
                 let traffic = Arc::new(TrafficCounters::default());
                 let entry = BackendEntry {
-                    info: Arc::new(new_info.clone()),
+                    info: Arc::clone(&new_info_arc),
                     status: Arc::new(parking_lot::Mutex::new(status)),
                     traffic: traffic.clone(),
                     pool_rx: rx.clone(),
+                    refill_notify: refill_notify.clone(),
                     cancel: cancel.clone(),
                     rt_chg_signal: self.rt_chg_signal.clone(),
                 };
                 new_entries.push(entry);
-                self.ancillary_handle.spawn(refill_pool_task(
-                    new_info,
+                pending_refills.push((
+                    (*new_info_arc).clone(),
                     tx,
                     rx,
+                    refill_notify,
                     cancel,
                     self.rt_chg_signal.clone(),
                 ));
@@ -441,6 +509,7 @@ impl BackendPool {
             .iter()
             .map(|e| BackendHotPath {
                 pool_rx: e.pool_rx.clone(),
+                refill_notify: e.refill_notify.clone(),
                 traffic: Arc::clone(&e.traffic),
                 status: Arc::clone(&e.status),
                 info_name: Arc::from(e.info.name.as_str()),
@@ -453,9 +522,39 @@ impl BackendPool {
             .collect::<Vec<_>>();
         self.hot_paths.store(Arc::new(hot_paths_vec));
 
+        let mut new_route_caches = vec![
+            Arc::new(CachedCandidates {
+                subgroups: Vec::new(),
+                unhealthy: vec![]
+            });
+            updated_route_map.len()
+        ];
+        for (name, &idx) in &updated_route_map {
+            let (subgroups, gu) = calculate_route_candidates(name, &new_entries, &groups);
+            new_route_caches[idx] = Arc::new(CachedCandidates {
+                subgroups,
+                unhealthy: gu,
+            });
+        }
+        self.route_map.store(Arc::new(updated_route_map));
+        self.route_caches.store(Arc::new(new_route_caches));
+
         guard.entries = new_entries;
         guard.groups = groups;
         guard.failover_order = failover_order;
+
+        // Spawn refill tasks after route_map, route_caches, and hot_paths are updated.
+        for (info, tx, rx, notify, cancel, rt_sig) in pending_refills {
+            self.ancillary_handle.spawn(refill_pool_task(
+                info,
+                tx,
+                rx,
+                notify,
+                cancel,
+                rt_sig,
+                self.clone(),
+            ));
+        }
 
         Ok((added, removed, kept))
     }
@@ -470,9 +569,15 @@ impl BackendPool {
     /// Returns `None` only if `index` is out of bounds (never happens in practice).
     pub fn get_pooled_connection(&self, index: usize) -> Option<PooledConn> {
         let hot_paths = self.hot_paths.load();
-        hot_paths.get(index).map(|hp| PooledConn {
-            stream: hp.pool_rx.try_recv().ok(),
-            traffic: Arc::clone(&hp.traffic),
+        hot_paths.get(index).map(|hp| {
+            let stream = hp.pool_rx.try_recv().ok();
+            if stream.is_some() {
+                hp.refill_notify.notify_one();
+            }
+            PooledConn {
+                stream,
+                traffic: Arc::clone(&hp.traffic),
+            }
         })
     }
 
@@ -518,7 +623,7 @@ impl BackendPool {
 
     /// Get the array index for a given route name to use in O(1) lookups.
     pub fn get_route_index(&self, route: &str) -> Option<usize> {
-        self.route_map.get(route).copied()
+        self.route_map.load().get(route).copied()
     }
 
     /// Get a lock-free guard to cached candidates for a specific route index.
@@ -531,6 +636,78 @@ impl BackendPool {
             }
         }
         self.cached.load_full()
+    }
+
+    /// Returns `true` if the passive circuit breaker for `index` is currently open.
+    #[inline]
+    pub fn is_circuit_open(&self, index: usize) -> bool {
+        let hot_paths = self.hot_paths.load();
+        hot_paths
+            .get(index)
+            .is_some_and(|hp| !hp.force_healthy && hp.status.lock().is_circuit_open())
+    }
+
+    /// Record a real-traffic connection success for passive circuit-breaker tracking.
+    #[inline]
+    pub fn record_connect_success(&self, index: usize) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            hp.status.lock().record_passive_success();
+        }
+    }
+
+    /// Record a real-traffic connection failure for passive circuit-breaker tracking.
+    /// Trips the circuit breaker open (with exponential backoff) on high failure rate,
+    /// and delegates to `mark_unhealthy` for threshold/history/hook tracking.
+    pub fn record_connect_failure(&self, index: usize, error: &str) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            if hp.force_healthy {
+                return;
+            }
+            let tripped = hp.status.lock().record_passive_failure();
+            if let Some(backoff) = tripped {
+                tracing::warn!(
+                    backend = %hp.info_name,
+                    backoff_secs = backoff.as_secs(),
+                    error = %error,
+                    "passive circuit breaker tripped open"
+                );
+            }
+        }
+        self.mark_unhealthy(index, error);
+    }
+
+    /// Mark a backend as healthy only if `index` still refers to `expected_name` (prevents stale reload indices).
+    pub fn mark_healthy_checked(
+        &self,
+        index: usize,
+        expected_name: &str,
+        latency: Duration,
+        handshake_latency: Option<Duration>,
+    ) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            if hp.info_name.as_ref() != expected_name {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.mark_healthy(index, latency, handshake_latency);
+    }
+
+    /// Mark a backend as unhealthy only if `index` still refers to `expected_name` (prevents stale reload indices).
+    pub fn mark_unhealthy_checked(&self, index: usize, expected_name: &str, error: &str) {
+        let hot_paths = self.hot_paths.load();
+        if let Some(hp) = hot_paths.get(index) {
+            if hp.info_name.as_ref() != expected_name {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.mark_unhealthy(index, error);
     }
 
     /// Mark a backend as healthy with measured latency.
@@ -548,10 +725,13 @@ impl BackendPool {
             let was_unhealthy = !status.healthy;
             status.last_check = Some(Instant::now());
             status.last_latency = Some(latency);
+            status.update_ewma(latency);
             if handshake_latency.is_some() {
                 status.last_handshake_latency = handshake_latency;
             }
             status.consecutive_successes += 1;
+            status.total_checks += 1;
+            status.successful_checks += 1;
             if status.consecutive_successes >= hp.recover_threshold {
                 if was_unhealthy {
                     if let Some(tx) = &hp.hook_tx {
@@ -560,6 +740,8 @@ impl BackendPool {
                     }
                 }
                 status.healthy = true;
+                status.circuit_open_until = None;
+                status.circuit_trip_count = 0;
             }
             status.consecutive_failures = 0;
 
@@ -596,6 +778,7 @@ impl BackendPool {
             // status.healthy will be set to false only if unhealthy_threshold is reached
             status.last_check = Some(Instant::now());
             status.consecutive_failures += 1;
+            status.total_checks += 1;
             if status.consecutive_failures >= hp.unhealthy_threshold {
                 if was_healthy {
                     if let Some(tx) = &hp.hook_tx {
@@ -733,14 +916,15 @@ impl BackendPool {
             unhealthy: cu,
         }));
 
+        let route_map = self.route_map.load();
         let mut new_route_caches = vec![
             Arc::new(CachedCandidates {
                 subgroups: Vec::new(),
                 unhealthy: vec![]
             });
-            self.route_map.len()
+            route_map.len()
         ];
-        for (name, &idx) in self.route_map.iter() {
+        for (name, &idx) in route_map.iter() {
             let (subgroups, gu) = calculate_route_candidates(name, &guard.entries, &guard.groups);
 
             new_route_caches[idx] = Arc::new(CachedCandidates {
@@ -782,6 +966,7 @@ mod tests {
             tls: None,
             enabled: None,
             force_healthy: false,
+            via: None,
         }
     }
 
@@ -1120,6 +1305,7 @@ mod tests {
             tls: None,
             enabled: None,
             force_healthy: false,
+            via: None,
         };
 
         let (added, removed, kept) = pool
@@ -1227,6 +1413,7 @@ mod tests {
             tls: None,
             enabled: None,
             force_healthy: false,
+            via: None,
         };
         let info = BackendInfo::from_config(&cfg_s5, 0, None).unwrap();
         match &info.endpoint {
@@ -1251,6 +1438,7 @@ mod tests {
             tls: None,
             enabled: None,
             force_healthy: false,
+            via: None,
         };
         let info = BackendInfo::from_config(&cfg_ss, 0, None).unwrap();
         match &info.endpoint {
@@ -1275,6 +1463,7 @@ mod tests {
             tls: None,
             enabled: None,
             force_healthy: false,
+            via: None,
         };
         let info = BackendInfo::from_config(&cfg_legacy, 0, None).unwrap();
         match &info.endpoint {
@@ -1299,6 +1488,7 @@ mod tests {
             tls: None,
             enabled: None,
             force_healthy: false,
+            via: None,
         };
         let info = BackendInfo::from_config(&cfg_tcp, 0, None).unwrap();
         match &info.endpoint {
@@ -1316,5 +1506,269 @@ mod tests {
             }
             _ => panic!("Expected TCP endpoint"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_backend_via_chained_socks5_end_to_end() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        /// Minimal mock no-auth SOCKS5 server that increments `hits` and forwards CONNECT.
+        async fn spawn_mock_socks5(hits: Arc<AtomicUsize>) -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut client, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits = hits.clone();
+                    tokio::spawn(async move {
+                        let mut greet = [0u8; 2];
+                        if client.read_exact(&mut greet).await.is_err() {
+                            return;
+                        }
+                        let mut methods = vec![0u8; greet[1] as usize];
+                        if client.read_exact(&mut methods).await.is_err() {
+                            return;
+                        }
+                        let _ = client.write_all(&[0x05, 0x00]).await;
+
+                        let mut req = [0u8; 4];
+                        if client.read_exact(&mut req).await.is_err() {
+                            return;
+                        }
+                        let dst: std::net::SocketAddr = match req[3] {
+                            0x01 => {
+                                let mut b = [0u8; 6];
+                                if client.read_exact(&mut b).await.is_err() {
+                                    return;
+                                }
+                                let ip = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                                let port = u16::from_be_bytes([b[4], b[5]]);
+                                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, port))
+                            }
+                            _ => return,
+                        };
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let Ok(mut upstream) = TcpStream::connect(dst).await else {
+                            return;
+                        };
+                        let _ = client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        // 1. Target echo server
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        // 2. Trampoline proxy B and Exit proxy A
+        let hop_b_hits = Arc::new(AtomicUsize::new(0));
+        let hop_a_hits = Arc::new(AtomicUsize::new(0));
+        let addr_b = spawn_mock_socks5(hop_b_hits.clone()).await;
+        let addr_a = spawn_mock_socks5(hop_a_hits.clone()).await;
+
+        let mut cfg_b = make_cfg(&addr_b.to_string(), "via-b");
+        cfg_b.pool_size = 2;
+        let mut cfg_a = make_cfg(&addr_a.to_string(), "exit-a");
+        cfg_a.pool_size = 2;
+        cfg_a.via = Some("via-group".to_string());
+
+        let via_group = GroupConfig {
+            name: "via-group".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
+            strategy: GroupStrategy::Failover,
+            members: vec![crate::config::GroupMemberConfig::String("via-b".to_string())],
+        };
+
+        // Keep `_route_tx` alive so `refill_pool_task` does not exit on dropped watch sender.
+        let (_route_tx, route_rx) = tokio::sync::watch::channel(0u64);
+        let pool = BackendPool::new(
+            &[cfg_b, cfg_a],
+            &[via_group],
+            None,
+            None,
+            route_rx,
+            &crate::config::FilterConfig::default(),
+            tokio::runtime::Handle::current(),
+            std::collections::HashSet::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Verify resolved via group route index on exit-a and that pooling is preserved (`pool_size == 2`)
+        {
+            let guard = pool.inner.read().await;
+            assert_eq!(guard.entries[1].info.name, "exit-a");
+            assert_eq!(guard.entries[1].info.pool_size, 2);
+            assert_eq!(guard.entries[1].info.via.as_deref(), Some("via-group"));
+            assert!(guard.entries[1].info.via_route_idx.is_some());
+        }
+
+        // Wait briefly for refill_pool_task to pre-warm exit-a through via-group (via-b)
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Route directly to exit-a via route_and_connect and confirm pooled connection hit!
+        let exit_route = pool
+            .get_route_index("exit-a")
+            .unwrap_or_else(|| {
+                // Use global failover order where exit-a is index 1; or test get_pooled_connection directly
+                usize::MAX
+            });
+        let _ = exit_route;
+        let pc = pool.get_pooled_connection(1).unwrap();
+        let pooled_stream = pc.stream.expect("exit-a should have a pre-warmed pooled chained connection");
+        let exit_info = {
+            let guard = pool.inner.read().await;
+            Arc::clone(&guard.entries[1].info)
+        };
+
+        // Connect through pooled chained stream (exit-a -> via-group (via-b) -> echo_addr)
+        let target = crate::outbound::TargetAddr::Ip(echo_addr);
+        let mut stream = exit_info
+            .connect_target_pooled(pooled_stream, &target)
+            .await
+            .unwrap();
+        stream.write_all(b"hello-trampoline").await.unwrap();
+        let mut resp = [0u8; 16];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"hello-trampoline");
+
+        // Both trampoline-b and exit-a MUST have been traversed!
+        assert!(hop_b_hits.load(Ordering::SeqCst) >= 1);
+        assert!(hop_a_hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_backend_health_rate_calculation() {
+        let b1 = make_cfg("127.0.0.1:8081", "b1");
+        let pool = new_test_pool(&[b1], &[], None, None).unwrap();
+
+        // Initially 0 checks -> health_rate is None
+        let views = pool.status_views().await;
+        assert_eq!(views[0].total_checks, 0);
+        assert_eq!(views[0].successful_checks, 0);
+        assert_eq!(views[0].health_rate, None);
+
+        // 3 successes + 1 failure => 3 / 4 = 0.75
+        pool.mark_healthy(0, Duration::from_millis(25), None);
+        pool.mark_healthy(0, Duration::from_millis(30), None);
+        pool.mark_unhealthy(0, "timeout");
+        pool.mark_healthy(0, Duration::from_millis(20), None);
+
+        let views = pool.status_views().await;
+        assert_eq!(views[0].total_checks, 4);
+        assert_eq!(views[0].successful_checks, 3);
+        assert!((views[0].health_rate.unwrap() - 0.75).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_ewma_urltest_prefers_stable_node_over_flaky_node() {
+        let mut b_flaky = make_cfg("127.0.0.1:8081", "flaky");
+        b_flaky.unhealthy_threshold = 5;
+        let b_stable = make_cfg("127.0.0.1:8082", "stable");
+
+        let g = GroupConfig {
+            name: "g-ewma".to_string(),
+            enabled: true,
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
+            strategy: GroupStrategy::UrlTest,
+            members: vec![
+                crate::config::GroupMemberConfig::String("flaky".to_string()),
+                crate::config::GroupMemberConfig::String("stable".to_string()),
+            ],
+        };
+
+        let pool = new_test_pool(&[b_flaky, b_stable], &[g], Some(&vec!["g-ewma".to_string()]), None).unwrap();
+
+        // flaky: 35ms raw latency, but 50% health rate (2 ok, 2 fail) -> penalized score ~70ms
+        pool.mark_healthy(0, Duration::from_millis(35), None);
+        pool.mark_unhealthy(0, "err1");
+        pool.mark_unhealthy(0, "err2");
+        pool.mark_healthy(0, Duration::from_millis(35), None);
+
+        // stable: 45ms latency, 100% health rate (4 ok) -> score 45ms
+        for _ in 0..4 {
+            pool.mark_healthy(1, Duration::from_millis(45), None);
+        }
+
+        pool.recalculate_candidates().await;
+        let (healthy, _) = pool.get_candidates().await;
+        assert_eq!(healthy.len(), 2);
+        assert_eq!(healthy[0].2.name, "stable");
+        assert_eq!(healthy[1].2.name, "flaky");
+    }
+
+    #[tokio::test]
+    async fn test_passive_circuit_breaker_trip_and_recover() {
+        let mut b1 = make_cfg("127.0.0.1:8081", "cb-node");
+        b1.unhealthy_threshold = 10; // High active threshold so only passive CB trips
+        let pool = new_test_pool(&[b1], &[], None, None).unwrap();
+
+        assert!(!pool.is_circuit_open(0));
+        // 3 consecutive real-traffic failures trip passive circuit breaker open
+        pool.record_connect_failure(0, "e1");
+        pool.record_connect_failure(0, "e2");
+        assert!(!pool.is_circuit_open(0));
+        pool.record_connect_failure(0, "e3");
+        assert!(pool.is_circuit_open(0));
+
+        // Passive success closes circuit breaker immediately
+        pool.record_connect_success(0);
+        assert!(!pool.is_circuit_open(0));
+    }
+
+    #[test]
+    fn test_active_connection_manager_and_kill_switch() {
+        let mgr = crate::stats::ActiveConnectionManager::new();
+        let g1 = mgr.register(
+            "10.0.0.1".to_string(),
+            "SOCKS5 (:1081)".to_string(),
+            "SOCKS5",
+            "example.com:443".to_string(),
+            Arc::from("us-east-1"),
+        );
+        let g2 = mgr.register(
+            "10.0.0.2".to_string(),
+            "HTTP (:8081)".to_string(),
+            "HTTP",
+            "google.com:443".to_string(),
+            Arc::from("eu-west-1"),
+        );
+
+        assert_eq!(mgr.list().len(), 2);
+        assert!(!g1.cancel().is_cancelled());
+        assert!(mgr.kill(g1.conn.id));
+        assert!(g1.cancel().is_cancelled());
+        assert!(!g2.cancel().is_cancelled());
+
+        let killed = mgr.kill_all();
+        assert_eq!(killed, 2);
+        assert!(g2.cancel().is_cancelled());
+
+        // RAII drop removes entries automatically
+        drop(g1);
+        assert_eq!(mgr.list().len(), 1);
+        drop(g2);
+        assert_eq!(mgr.list().len(), 0);
     }
 }

@@ -18,9 +18,14 @@ pub struct BackendStatusView {
     pub healthy: bool,
     pub enabled: bool,
     pub last_latency_ms: Option<u64>,
+    pub ewma_latency_ms: Option<u64>,
     pub handshake_latency_ms: Option<u64>,
+    pub circuit_open: bool,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
+    pub total_checks: u64,
+    pub successful_checks: u64,
+    pub health_rate: Option<f64>,
     pub history: Vec<HealthCheckResult>,
     // Traffic stats
     pub bytes_up: u64,
@@ -33,6 +38,8 @@ pub struct BackendStatusView {
     pub pool_stale: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// Serializable tree node representing routing topology.
@@ -64,6 +71,9 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
 
         let status = e.status.lock();
         let handshake_latency_ms = status.last_handshake_latency.map(|d| d.as_millis() as u64);
+        let ewma_latency_ms = status.ewma_latency_ms.map(|v| v.round() as u64);
+        let circuit_open = status.is_circuit_open();
+        let health_rate = status.health_rate();
 
         views.push(BackendStatusView {
             name: e.info.name.clone(),
@@ -71,8 +81,13 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
             healthy: status.healthy,
             enabled: status.enabled,
             last_latency_ms: status.last_latency.map(|d| d.as_millis() as u64),
+            ewma_latency_ms,
+            circuit_open,
             consecutive_failures: status.consecutive_failures,
             consecutive_successes: status.consecutive_successes,
+            total_checks: status.total_checks,
+            successful_checks: status.successful_checks,
+            health_rate,
             history: status.history.iter().cloned().collect(),
             bytes_up: e.traffic.bytes_up.load(Ordering::Relaxed),
             bytes_down: e.traffic.bytes_down.load(Ordering::Relaxed),
@@ -83,6 +98,7 @@ fn collect_backend_views(entries: &[BackendEntry], groups: &[Group]) -> Vec<Back
             pool_stale: e.traffic.pool_stale.load(Ordering::Relaxed),
             handshake_latency_ms,
             group: group_name,
+            via: e.info.via.clone(),
         });
     }
     views

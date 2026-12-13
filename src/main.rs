@@ -239,9 +239,10 @@ async fn main_async(
     ancillary_handle.spawn(hook_manager.run());
 
     let mut ancillary_handles = Vec::new();
-    // Spawn filter background manager task if enabled
+    // Spawn filter background manager task if enabled (respecting persisted SQLite state)
     let mut adblock_cancel = CancellationToken::new();
-    if config.filter.enabled {
+    let local_filter_cancel = CancellationToken::new();
+    if config.filter.enabled || pool.filter_manager.is_enabled() {
         let adblock_pool = pool.clone();
         let adblock_config = config.filter.clone();
         let token = adblock_cancel.clone();
@@ -347,7 +348,7 @@ async fn main_async(
                 if let (Some(f_cfg), Some(mgr)) = (filter_cfg, handler.local_filter()) {
                     let mgr_clone = mgr.clone();
                     let pool_clone = pool.clone();
-                    let token = adblock_cancel.clone();
+                    let token = local_filter_cancel.clone();
                     ancillary_handles.push(ancillary_handle.spawn(async move {
                         crate::filter::start_filter_manager(
                             mgr_clone,
@@ -427,18 +428,8 @@ async fn main_async(
                         }));
                     }
 
-                    // Wait forever unless cancelled
-                    let mut sigterm =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                            .unwrap();
-                    let mut sigint =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                            .unwrap();
-                    tokio::select! {
-                        _ = sigterm.recv() => {}
-                        _ = sigint.recv() => {}
-                        _ = cancel.cancelled() => {}
-                    }
+                    // Wait until main_async cancels inbound_cancel on SIGINT/SIGTERM
+                    cancel.cancelled().await;
 
                     for h in handles {
                         let _ = h.await;
@@ -477,14 +468,19 @@ async fn main_async(
 
     tracing::info!("RaptorLB is running. Send SIGHUP to reload config, Ctrl+C to stop.");
 
-    // Set up SIGHUP listener (Unix-only).
+    // Set up SIGHUP and SIGTERM listeners (Unix-only).
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    // Main event loop: wait for SIGHUP (reload) or SIGINT/Ctrl+C (shutdown).
+    // Main event loop: wait for SIGHUP (reload) or SIGINT/SIGTERM (shutdown).
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                tracing::info!("shutting down...");
+                tracing::info!("SIGINT received — shutting down...");
+                break;
+            }
+            _ = sigterm.recv() => {
+                tracing::info!("SIGTERM received — shutting down...");
                 break;
             }
             _ = sighup.recv() => {
@@ -521,6 +517,7 @@ async fn main_async(
     .await?;
 
     adblock_cancel.cancel();
+    local_filter_cancel.cancel();
     health_cancel.cancel();
 
     for handle in ancillary_handles {

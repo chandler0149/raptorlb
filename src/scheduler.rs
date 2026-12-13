@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use crate::backend::{BackendEntry, BackendInfo};
 use crate::config::{GroupConfig, GroupStrategy};
@@ -193,11 +192,11 @@ pub fn collect_group_candidates_recursive(
     for member in &group.members {
         match member {
             GroupMember::Backend(idx, weight) => {
-                let effective_weight = weight * parent_weight;
+                let effective_weight = weight.saturating_mul(parent_weight);
                 if let Some(entry) = entries.get(*idx) {
                     let status = entry.status.lock();
                     if status.enabled {
-                        if status.healthy {
+                        if status.healthy && !status.is_circuit_open() {
                             healthy_subgroups.push(RawSubGroup {
                                 strategy: GroupStrategy::Failover,
                                 members: vec![(*idx, effective_weight)],
@@ -209,7 +208,7 @@ pub fn collect_group_candidates_recursive(
                 }
             }
             GroupMember::Group(g_idx, weight) => {
-                let effective_weight = weight * parent_weight;
+                let effective_weight = weight.saturating_mul(parent_weight);
                 if let Some(nested) = groups.get(*g_idx) {
                     let (mut gh, mut gu) = collect_group_candidates_recursive(
                         nested,
@@ -231,11 +230,16 @@ pub fn collect_group_candidates_recursive(
                 .into_iter()
                 .flat_map(|sg| sg.members)
                 .collect();
-            flat.sort_by_key(|&(idx, _)| {
-                entries
-                    .get(idx)
-                    .and_then(|e| e.status.lock().last_latency)
-                    .unwrap_or(Duration::MAX)
+            flat.sort_by(|&(a, _), &(b, _)| {
+                let score_a = entries
+                    .get(a)
+                    .map(|e| e.status.lock().urltest_score_ms())
+                    .unwrap_or(f64::INFINITY);
+                let score_b = entries
+                    .get(b)
+                    .map(|e| e.status.lock().urltest_score_ms())
+                    .unwrap_or(f64::INFINITY);
+                score_a.total_cmp(&score_b)
             });
             (
                 vec![RawSubGroup {
@@ -437,11 +441,21 @@ pub fn build_wrr_choices(
         }
     }
 
-    let total: i64 = raw.iter().sum();
+    let mut total: i64 = raw.iter().sum();
 
     if total == 0 {
         // All weights zero — simple round-robin over positions.
         return (0..healthy.len()).collect();
+    }
+
+    // Cap the precomputed WRR schedule size so large coprime weights do not cause huge allocations.
+    const MAX_WRR_SLOTS: i64 = 1024;
+    if total > MAX_WRR_SLOTS {
+        let scale = MAX_WRR_SLOTS as f64 / total as f64;
+        for w in &mut raw {
+            *w = ((*w as f64 * scale).round() as i64).max(1);
+        }
+        total = raw.iter().sum();
     }
 
     // Nginx smooth WRR — store healthy-array *positions*, not backend indices.

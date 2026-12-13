@@ -180,10 +180,11 @@ pub async fn relay_and_track<I>(
     mut inbound_stream: I,
     mut backend_stream: crate::outbound::BackendStream,
     traffic: Arc<crate::backend::TrafficCounters>,
+    backend_name: Arc<str>,
     inbound_stats: Option<Arc<crate::backend::InboundStats>>,
     client_id: crate::stats::ClientId,
     target: &TargetAddr,
-    protocol_name: &str,
+    protocol_name: &'static str,
     pool: &crate::backend::BackendPool,
 ) -> Result<(), anyhow::Error>
 where
@@ -220,33 +221,62 @@ where
         .total_connections
         .fetch_add(1, Ordering::Relaxed);
 
-    let mut up_counters = crate::relay::StackVec::<4>::new();
+    let inbound_label = inbound_stats
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| protocol_name.to_string());
+    let conn_guard = pool.conn_manager.register(
+        client_id.to_string(),
+        inbound_label,
+        protocol_name,
+        target.to_string(),
+        backend_name,
+    );
+
+    let mut up_counters = crate::relay::StackVec::<5>::new();
     up_counters.push(&traffic.bytes_up);
     if let Some(ref ds) = domain_stats {
         up_counters.push(&ds.tx_bytes);
     }
     up_counters.push(&client_stats.tx_bytes);
+    up_counters.push(&conn_guard.conn.bytes_up);
 
-    let mut down_counters = crate::relay::StackVec::<4>::new();
+    let mut down_counters = crate::relay::StackVec::<5>::new();
     down_counters.push(&traffic.bytes_down);
     if let Some(ref ds) = domain_stats {
         down_counters.push(&ds.rx_bytes);
     }
     down_counters.push(&client_stats.rx_bytes);
+    down_counters.push(&conn_guard.conn.bytes_down);
 
     if let Some(ref stats) = inbound_stats {
         up_counters.push(&stats.tx_bytes);
         down_counters.push(&stats.rx_bytes);
     }
 
-    match crate::relay::relay(
-        &mut inbound_stream,
-        &mut backend_stream,
-        up_counters,
-        down_counters,
-    )
-    .await
-    {
+    let relay_res = tokio::select! {
+        biased;
+        _ = conn_guard.cancel().cancelled() => {
+            tracing::info!(
+                conn_id = conn_guard.conn.id,
+                target = %target,
+                "{} connection killed via kill switch",
+                protocol_name
+            );
+            Ok((
+                conn_guard.conn.bytes_up.load(Ordering::Relaxed),
+                conn_guard.conn.bytes_down.load(Ordering::Relaxed),
+            ))
+        }
+        res = crate::relay::relay(
+            &mut inbound_stream,
+            &mut backend_stream,
+            up_counters,
+            down_counters,
+        ) => res,
+    };
+
+    match relay_res {
         Ok((up, down)) => {
             tracing::debug!(
                 target = %target,
@@ -307,8 +337,7 @@ pub enum PrebuiltInboundHandler {
         stats: Arc<crate::backend::InboundStats>,
         local_filter: Option<Arc<crate::filter::FilterManager>>,
         tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
-        username: Option<Arc<String>>,
-        password: Option<Arc<String>>,
+        auth: http::PrebuiltHttpAuth,
         route_idx: Option<usize>,
     },
     Mtproto {
@@ -422,12 +451,12 @@ impl PrebuiltInboundHandler {
                     .map(crate::tls::create_tls_acceptor)
                     .transpose()?;
                 let route_idx = route.as_ref().and_then(|r| pool.get_route_index(r));
+                let auth = http::PrebuiltHttpAuth::new(username.clone(), password.clone());
                 Ok(Self::Http {
                     stats,
                     local_filter,
                     tls_acceptor,
-                    username: username.clone().map(Arc::new),
-                    password: password.clone().map(Arc::new),
+                    auth,
                     route_idx,
                 })
             }
@@ -539,8 +568,7 @@ impl PrebuiltInboundHandler {
                 stats,
                 local_filter,
                 tls_acceptor,
-                username,
-                password,
+                auth,
                 route_idx,
             } => {
                 http::serve_http_stream_prebuilt(
@@ -550,8 +578,7 @@ impl PrebuiltInboundHandler {
                     Arc::clone(stats),
                     local_filter.clone(),
                     tls_acceptor.clone(),
-                    username.clone(),
-                    password.clone(),
+                    auth.clone(),
                     *route_idx,
                 )
                 .await
@@ -590,6 +617,7 @@ pub async fn run_prebuilt_inbound(
     tracing::info!(listen = %listen_addr, kind = label, "Inbound listener started");
 
     if let PrebuiltInboundHandler::Shadowsocks {
+        local_filter,
         state,
         route_idx,
         udp_enabled: true,
@@ -600,14 +628,18 @@ pub async fn run_prebuilt_inbound(
         let password_clone = state.password.to_string();
         let method = state.method;
         let pool_clone = pool.clone();
+        let local_filter_clone = local_filter.clone();
         let route_idx = *route_idx;
+        let udp_cancel = cancel.clone();
         tokio::spawn(async move {
             if let Err(e) = shadowsocks::run_shadowsocks_udp(
                 listen_addr_clone,
                 password_clone,
                 method,
                 pool_clone,
+                local_filter_clone,
                 route_idx,
+                udp_cancel,
             )
             .await
             {

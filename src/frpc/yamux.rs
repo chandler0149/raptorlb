@@ -12,8 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream;
+use tokio_util::sync::CancellationToken;
 
 const YAMUX_VERSION: u8 = 0;
+const MAX_YAMUX_FRAME_LEN: usize = 1024 * 1024; // 1 MiB safety cap per DATA frame
 const YAMUX_TYPE_DATA: u8 = 0x0;
 const YAMUX_TYPE_WINDOW_UPDATE: u8 = 0x1;
 const YAMUX_TYPE_PING: u8 = 0x2;
@@ -101,6 +103,14 @@ pub struct YamuxSession {
     next_stream_id: AtomicU32,
     alive: Arc<AtomicBool>,
     ping_id: AtomicU32,
+    cancel: CancellationToken,
+}
+
+impl Drop for YamuxSession {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.cancel.cancel();
+    }
 }
 
 impl YamuxSession {
@@ -158,6 +168,7 @@ impl YamuxSession {
         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<YamuxFrame>();
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<YamuxControl>();
         let alive = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::new();
 
         let session = Arc::new(Self {
             ctrl_tx: ctrl_tx.clone(),
@@ -165,12 +176,22 @@ impl YamuxSession {
             next_stream_id: AtomicU32::new(if is_client { 1 } else { 2 }),
             alive: alive.clone(),
             ping_id: AtomicU32::new(1),
+            cancel: cancel.clone(),
         });
 
         let alive_writer = alive.clone();
+        let cancel_writer = cancel.clone();
         tokio::spawn(async move {
             let mut write_buf = BytesMut::with_capacity(65536);
-            while let Some(frame) = frame_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = cancel_writer.cancelled() => break,
+                    f = frame_rx.recv() => match f {
+                        Some(f) => f,
+                        None => break,
+                    },
+                };
                 frame.encode_header(&mut write_buf);
                 if !frame.data.is_empty() {
                     write_buf.extend_from_slice(&frame.data);
@@ -193,11 +214,17 @@ impl YamuxSession {
                 }
             }
             alive_writer.store(false, Ordering::Relaxed);
+            cancel_writer.cancel();
         });
 
         let alive_reader = alive.clone();
+        let cancel_reader = cancel.clone();
         let frame_tx_reader = frame_tx.clone();
-        let ctrl_tx_reader = ctrl_tx.clone();
+        let ctrl_tx_reader = if accept_tx.is_some() {
+            Some(ctrl_tx.clone())
+        } else {
+            None
+        };
         tokio::spawn(async move {
             let mut read_buf = BytesMut::with_capacity(65536);
             let mut streams: FxHashMap<
@@ -220,6 +247,10 @@ impl YamuxSession {
 
                 tokio::select! {
                     biased;
+                    _ = cancel_reader.cancelled() => {
+                        close_reason = "yamux session cancelled".to_string();
+                        break;
+                    }
                     ctrl = ctrl_rx.recv() => {
                         match ctrl {
                             Some(YamuxControl::AddStream(id, tx, shared)) => {
@@ -247,7 +278,12 @@ impl YamuxSession {
                             Ok(_) => {
                                 let mut go_away = false;
                                 while read_buf.len() >= 12 {
-                                    let _version = read_buf[0];
+                                    let version = read_buf[0];
+                                    if version != YAMUX_VERSION {
+                                        close_reason = format!("invalid yamux version: {}", version);
+                                        go_away = true;
+                                        break;
+                                    }
                                     let msg_type = read_buf[1];
                                     let flags = u16::from_be_bytes([read_buf[2], read_buf[3]]);
                                     let stream_id = u32::from_be_bytes([
@@ -264,12 +300,18 @@ impl YamuxSession {
                                     ]);
 
                                     let payload_len = if msg_type == YAMUX_TYPE_DATA {
-                                        length as usize
+                                        let len = length as usize;
+                                        if len > MAX_YAMUX_FRAME_LEN {
+                                            close_reason = format!("yamux DATA frame too large: {} bytes", len);
+                                            go_away = true;
+                                            break;
+                                        }
+                                        len
                                     } else {
                                         0
                                     };
 
-                                    if read_buf.len() < 12 + payload_len {
+                                    if read_buf.len() < 12usize.saturating_add(payload_len) {
                                         break;
                                     }
 
@@ -282,7 +324,9 @@ impl YamuxSession {
 
                                     // Handle SYN for incoming stream if accept_tx is configured
                                     if (flags & YAMUX_FLAG_SYN) != 0 && stream_id != 0 && !streams.contains_key(&stream_id) {
-                                        if let Some(ref acc_tx) = accept_tx {
+                                        if let (Some(acc_tx), Some(ctrl_tx_r)) =
+                                            (accept_tx.as_ref(), ctrl_tx_reader.as_ref())
+                                        {
                                             let (data_tx, data_rx) = mpsc::unbounded_channel();
                                             let shared = Arc::new(YamuxStreamShared::new());
                                             streams.insert(stream_id, (Some(data_tx), shared.clone()));
@@ -297,7 +341,7 @@ impl YamuxSession {
                                             let stream = YamuxStream {
                                                 stream_id,
                                                 frame_tx: frame_tx_reader.clone(),
-                                                ctrl_tx: ctrl_tx_reader.clone(),
+                                                ctrl_tx: ctrl_tx_r.clone(),
                                                 data_rx,
                                                 shared,
                                                 pending_read: None,
@@ -327,26 +371,8 @@ impl YamuxSession {
                                                     shared.wake_sender();
                                                 }
                                                 if !payload.is_empty() {
-                                                    let len = payload.len() as u32;
                                                     if let Some(data_tx) = data_tx_opt.as_ref() {
                                                         let _ = data_tx.send(payload);
-                                                    }
-                                                    // Batch window updates until consumed bytes reach half the initial window (128 KB)
-                                                    let prev_ack = shared
-                                                        .pending_window_ack
-                                                        .fetch_add(len, Ordering::Relaxed);
-                                                    let total_ack = prev_ack + len;
-                                                    if total_ack >= (YAMUX_INITIAL_WINDOW / 2) {
-                                                        shared
-                                                            .pending_window_ack
-                                                            .store(0, Ordering::Relaxed);
-                                                        let _ = frame_tx_reader.send(YamuxFrame {
-                                                            msg_type: YAMUX_TYPE_WINDOW_UPDATE,
-                                                            flags: 0,
-                                                            stream_id,
-                                                            length: total_ack,
-                                                            data: Bytes::new(),
-                                                        });
                                                     }
                                                 }
                                                 if (flags & YAMUX_FLAG_FIN) != 0 {
@@ -398,6 +424,7 @@ impl YamuxSession {
 
             tracing::debug!(reason = %close_reason, "yamux session reader exited");
             alive_reader.store(false, Ordering::Relaxed);
+            cancel_reader.cancel();
             for (_, (_, shared)) in streams.drain() {
                 shared.set_reset(close_reason.clone());
             }
@@ -514,6 +541,25 @@ impl AsyncRead for YamuxStream {
                     let to_copy = std::cmp::min(buf.remaining(), data.len());
                     buf.put_slice(&data[..to_copy]);
                     data.advance(to_copy);
+                    // Credit receive window only after bytes are actually consumed by the caller
+                    // (true end-to-end flow control / backpressure).
+                    let prev_ack = self
+                        .shared
+                        .pending_window_ack
+                        .fetch_add(to_copy as u32, Ordering::Relaxed);
+                    let total_ack = prev_ack + to_copy as u32;
+                    if total_ack >= (YAMUX_INITIAL_WINDOW / 2) {
+                        self.shared
+                            .pending_window_ack
+                            .store(0, Ordering::Relaxed);
+                        let _ = self.frame_tx.send(YamuxFrame {
+                            msg_type: YAMUX_TYPE_WINDOW_UPDATE,
+                            flags: 0,
+                            stream_id: self.stream_id,
+                            length: total_ack,
+                            data: Bytes::new(),
+                        });
+                    }
                     return Poll::Ready(Ok(()));
                 }
             }

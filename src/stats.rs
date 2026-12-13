@@ -39,9 +39,21 @@ pub struct ClientStatsView {
     pub rx_bytes: u64,
 }
 
+const CLIENT_STATS_HIGH_WATERMARK: usize = 4096;
+const CLIENT_STATS_PRUNE_TARGET: usize = 2048;
+
+struct PruningResetGuard(Arc<AtomicBool>);
+impl Drop for PruningResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientStatsManager {
     map: Arc<DashMap<ClientId, Arc<ClientStats>, FastBuildHasher>>,
+    approx_len: Arc<std::sync::atomic::AtomicUsize>,
+    is_pruning: Arc<AtomicBool>,
     /// Lock-free dedicated fast-path slot for all Unix domain socket connections.
     unix_stats: Arc<ClientStats>,
 }
@@ -50,6 +62,8 @@ impl ClientStatsManager {
     pub fn new() -> Self {
         Self {
             map: Arc::new(DashMap::with_hasher(FastBuildHasher::default())),
+            approx_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            is_pruning: Arc::new(AtomicBool::new(false)),
             unix_stats: Arc::new(ClientStats::default()),
         }
     }
@@ -62,10 +76,52 @@ impl ClientStatsManager {
         if let Some(stats) = self.map.get(id) {
             return stats.clone();
         }
-        self.map
+        if self.approx_len.load(Ordering::Relaxed) >= CLIENT_STATS_HIGH_WATERMARK
+            && !self.is_pruning.swap(true, Ordering::Acquire)
+        {
+            let this = self.clone();
+            std::thread::spawn(move || {
+                let _guard = PruningResetGuard(this.is_pruning.clone());
+                this.prune_to(CLIENT_STATS_PRUNE_TARGET);
+            });
+        }
+        let mut inserted = false;
+        let res = self
+            .map
             .entry(id.clone())
-            .or_insert_with(|| Arc::new(ClientStats::default()))
-            .clone()
+            .or_insert_with(|| {
+                inserted = true;
+                Arc::new(ClientStats::default())
+            })
+            .clone();
+        if inserted {
+            self.approx_len.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn prune_to(&self, limit: usize) {
+        let len = self.map.len();
+        if len <= limit {
+            self.approx_len.store(len, Ordering::Relaxed);
+            return;
+        }
+        let mut entries: Vec<_> = self
+            .map
+            .iter()
+            .map(|entry| {
+                let stats = entry.value();
+                let score = stats.tx_bytes.load(Ordering::Relaxed)
+                    + stats.rx_bytes.load(Ordering::Relaxed)
+                    + stats.total_connections.load(Ordering::Relaxed);
+                (entry.key().clone(), score)
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
+        for (client_id, _) in entries.into_iter().skip(limit) {
+            self.map.remove(&client_id);
+        }
+        self.approx_len.store(self.map.len(), Ordering::Relaxed);
     }
 
     pub fn get_views(&self) -> Vec<ClientStatsView> {
@@ -122,6 +178,7 @@ const DOMAIN_STATS_PRUNE_TARGET: usize = 256;
 #[derive(Clone)]
 pub struct DomainStatsManager {
     map: Arc<DashMap<String, Arc<DomainStats>, FastBuildHasher>>,
+    approx_len: Arc<std::sync::atomic::AtomicUsize>,
     is_pruning: Arc<AtomicBool>,
 }
 
@@ -132,6 +189,7 @@ impl DomainStatsManager {
                 DOMAIN_STATS_HIGH_WATERMARK,
                 FastBuildHasher::default(),
             )),
+            approx_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             is_pruning: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -141,25 +199,35 @@ impl DomainStatsManager {
             return stats.clone();
         }
 
-        if self.map.len() >= DOMAIN_STATS_HIGH_WATERMARK
+        if self.approx_len.load(Ordering::Relaxed) >= DOMAIN_STATS_HIGH_WATERMARK
             && !self.is_pruning.swap(true, Ordering::Acquire)
         {
             let this = self.clone();
-            // Offload shard iteration & sorting off the hot accept path when a background pool exists.
             std::thread::spawn(move || {
+                let _guard = PruningResetGuard(this.is_pruning.clone());
                 this.prune_to(DOMAIN_STATS_PRUNE_TARGET);
-                this.is_pruning.store(false, Ordering::Release);
             });
         }
 
-        self.map
+        let mut inserted = false;
+        let res = self
+            .map
             .entry(domain.to_string())
-            .or_insert_with(|| Arc::new(DomainStats::default()))
-            .clone()
+            .or_insert_with(|| {
+                inserted = true;
+                Arc::new(DomainStats::default())
+            })
+            .clone();
+        if inserted {
+            self.approx_len.fetch_add(1, Ordering::Relaxed);
+        }
+        res
     }
 
     fn prune_to(&self, limit: usize) {
-        if self.map.len() <= limit {
+        let len = self.map.len();
+        if len <= limit {
+            self.approx_len.store(len, Ordering::Relaxed);
             return;
         }
 
@@ -182,6 +250,7 @@ impl DomainStatsManager {
         for (domain, _) in entries.into_iter().skip(limit) {
             self.map.remove(&domain);
         }
+        self.approx_len.store(self.map.len(), Ordering::Relaxed);
     }
 
     pub fn increment_block(&self, domain: &str) {
@@ -209,5 +278,144 @@ impl DomainStatsManager {
         });
         views.truncate(15);
         views
+    }
+}
+
+/// Live metadata and kill-switch token for an active relayed connection.
+pub struct ActiveConnection {
+    pub id: u64,
+    pub client: String,
+    pub inbound: String,
+    pub protocol: &'static str,
+    pub target: String,
+    pub backend: Arc<str>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_instant: std::time::Instant,
+    pub bytes_up: AtomicU64,
+    pub bytes_down: AtomicU64,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Serializable view of an active connection for `GET /api/connections`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveConnectionView {
+    pub id: u64,
+    pub client: String,
+    pub inbound: String,
+    pub protocol: &'static str,
+    pub target: String,
+    pub backend: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub duration_secs: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+/// RAII guard that automatically removes an active connection entry when the relay exits.
+pub struct ActiveConnectionGuard {
+    id: u64,
+    map: Arc<DashMap<u64, Arc<ActiveConnection>, FastBuildHasher>>,
+    pub conn: Arc<ActiveConnection>,
+}
+
+impl ActiveConnectionGuard {
+    #[inline]
+    pub fn cancel(&self) -> &tokio_util::sync::CancellationToken {
+        &self.conn.cancel
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.map.remove(&self.id);
+    }
+}
+
+/// Lock-free registry of live active connections supporting inspection and kill-switch cancellation.
+#[derive(Clone)]
+pub struct ActiveConnectionManager {
+    next_id: Arc<AtomicU64>,
+    map: Arc<DashMap<u64, Arc<ActiveConnection>, FastBuildHasher>>,
+}
+
+impl ActiveConnectionManager {
+    pub fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            map: Arc::new(DashMap::with_hasher(FastBuildHasher::default())),
+        }
+    }
+
+    pub fn register(
+        &self,
+        client: String,
+        inbound: String,
+        protocol: &'static str,
+        target: String,
+        backend: Arc<str>,
+    ) -> ActiveConnectionGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let conn = Arc::new(ActiveConnection {
+            id,
+            client,
+            inbound,
+            protocol,
+            target,
+            backend,
+            started_at: chrono::Utc::now(),
+            started_instant: std::time::Instant::now(),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        self.map.insert(id, Arc::clone(&conn));
+        ActiveConnectionGuard {
+            id,
+            map: Arc::clone(&self.map),
+            conn,
+        }
+    }
+
+    pub fn list(&self) -> Vec<ActiveConnectionView> {
+        let now = std::time::Instant::now();
+        let mut views: Vec<ActiveConnectionView> = self
+            .map
+            .iter()
+            .map(|entry| {
+                let c = entry.value();
+                ActiveConnectionView {
+                    id: c.id,
+                    client: c.client.clone(),
+                    inbound: c.inbound.clone(),
+                    protocol: c.protocol,
+                    target: c.target.clone(),
+                    backend: c.backend.to_string(),
+                    started_at: c.started_at,
+                    duration_secs: now.duration_since(c.started_instant).as_secs(),
+                    bytes_up: c.bytes_up.load(Ordering::Relaxed),
+                    bytes_down: c.bytes_down.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        views.sort_unstable_by_key(|v| std::cmp::Reverse(v.bytes_up + v.bytes_down));
+        views
+    }
+
+    pub fn kill(&self, id: u64) -> bool {
+        if let Some(entry) = self.map.get(&id) {
+            entry.value().cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn kill_all(&self) -> usize {
+        let mut count = 0;
+        for entry in self.map.iter() {
+            entry.value().cancel.cancel();
+            count += 1;
+        }
+        count
     }
 }

@@ -29,8 +29,9 @@ pub async fn ss_connect_fresh(
     ctx: SharedContext,
     target: &TargetAddr,
     timeout: Duration,
+    pool: Option<&crate::backend::BackendPool>,
 ) -> io::Result<BackendStream> {
-    let raw = crate::outbound::connect_endpoint(backend, timeout).await?;
+    let raw = crate::outbound::connect_endpoint(backend, timeout, pool).await?;
     let ss_addr = to_ss_address(target);
     let client_stream = ProxyClientStream::from_stream(ctx, raw, svr_cfg.as_ref(), ss_addr);
     Ok(BackendStream::shadowsocks(client_stream))

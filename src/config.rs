@@ -529,6 +529,9 @@ pub struct BackendConfig {
     /// TCP specific configuration.
     #[serde(default)]
     pub tcp: Option<TcpConfig>,
+    /// Optional name of another backend or group to dial through (chained proxy).
+    #[serde(default)]
+    pub via: Option<String>,
 }
 
 fn default_unhealthy_threshold() -> u32 {
@@ -724,6 +727,12 @@ impl Config {
                             label
                         );
                     }
+                    if backend.via.is_some() {
+                        anyhow::bail!(
+                            "{}: direct backend cannot specify 'via'",
+                            label
+                        );
+                    }
                 }
                 other => {
                     anyhow::bail!("{}: unknown backend type '{}'", label, other);
@@ -803,6 +812,88 @@ impl Config {
             for group in &self.groups {
                 if *state.get(group.name.as_str()).unwrap_or(&0) == 0 {
                     dfs(group.name.as_str(), &group_map, &group_names, &mut state)?;
+                }
+            }
+        }
+
+        // Validate backend `via` (chained proxy) references (standalone backend OR group)
+        // and detect cycles across the combined backend + group dependency graph.
+        {
+            let mut adj: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::with_capacity(self.backends.len() + self.groups.len());
+
+            for (i, backend) in self.backends.iter().enumerate() {
+                let name = backend
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("backend-{}", i));
+                if let Some(ref via_name) = backend.via {
+                    if !backend_names.contains(via_name) && !group_names.contains(via_name) {
+                        anyhow::bail!(
+                            "backend '{}' refers to non-existent via target '{}' (must be a backend or group name)",
+                            name,
+                            via_name
+                        );
+                    }
+                    if via_name == &name {
+                        anyhow::bail!(
+                            "backend '{}' cannot reference itself in 'via'",
+                            name
+                        );
+                    }
+                    if let Some(ref addr) = backend.address {
+                        if addr.starts_with("unix://")
+                            || addr.starts_with('/')
+                            || addr.starts_with("./")
+                            || addr.starts_with("../")
+                            || backend.backend_type == "uds"
+                        {
+                            anyhow::bail!(
+                                "backend '{}': UDS backend cannot specify 'via'",
+                                name
+                            );
+                        }
+                    }
+                    adj.insert(name, vec![via_name.clone()]);
+                }
+            }
+
+            for group in &self.groups {
+                let members: Vec<String> = group
+                    .members
+                    .iter()
+                    .filter_map(|m| m.name().map(String::from))
+                    .collect();
+                adj.insert(group.name.clone(), members);
+            }
+
+            let mut state: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+            fn dfs_via<'a>(
+                current: &'a str,
+                adj: &'a std::collections::HashMap<String, Vec<String>>,
+                state: &mut std::collections::HashMap<&'a str, u8>,
+            ) -> Result<()> {
+                state.insert(current, 1);
+                if let Some(neighbors) = adj.get(current) {
+                    for next in neighbors {
+                        let s = *state.get(next.as_str()).unwrap_or(&0);
+                        if s == 1 {
+                            anyhow::bail!(
+                                "cycle detected in backend 'via' chain involving '{}'",
+                                next
+                            );
+                        } else if s == 0 {
+                            dfs_via(next.as_str(), adj, state)?;
+                        }
+                    }
+                }
+                state.insert(current, 2);
+                Ok(())
+            }
+
+            for name in adj.keys() {
+                if *state.get(name.as_str()).unwrap_or(&0) == 0 {
+                    dfs_via(name.as_str(), &adj, &mut state)?;
                 }
             }
         }
@@ -944,6 +1035,7 @@ mod tests {
                     tls: None,
                     enabled: None,
                     force_healthy: false,
+                    via: None,
                 },
                 BackendConfig {
                     unhealthy_threshold: 1,
@@ -961,6 +1053,7 @@ mod tests {
                     tls: None,
                     enabled: None,
                     force_healthy: false,
+                    via: None,
                 },
             ],
             groups: vec![GroupConfig {
@@ -1006,6 +1099,7 @@ mod tests {
                 tls: None,
                 enabled: None,
                 force_healthy: false,
+                via: None,
             }],
             groups: vec![
                 GroupConfig {
@@ -1066,6 +1160,7 @@ mod tests {
                     tls: None,
                     enabled: None,
                     force_healthy: false,
+                    via: None,
                 },
                 BackendConfig {
                     unhealthy_threshold: 1,
@@ -1083,6 +1178,7 @@ mod tests {
                     tls: None,
                     enabled: None,
                     force_healthy: false,
+                    via: None,
                 },
             ],
             groups: vec![
@@ -1398,5 +1494,162 @@ backends:
         let cfg: Config = serde_yaml::from_str(yaml).unwrap();
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("unknown frpc server"));
+    }
+
+    #[test]
+    fn test_backend_via_valid_multihop() {
+        let yaml = r#"
+backends:
+  - type: socks5
+    name: "hop-1"
+    address: "127.0.0.1:10801"
+  - type: socks5
+    name: "hop-2"
+    address: "127.0.0.1:10802"
+    via: "hop-1"
+  - type: ss
+    name: "exit-node"
+    address: "exit.example.com:8388"
+    username: "aes-256-gcm"
+    password: "secret"
+    via: "hop-2"
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.backends[1].via.as_deref(), Some("hop-1"));
+        assert_eq!(cfg.backends[2].via.as_deref(), Some("hop-2"));
+    }
+
+    #[test]
+    fn test_backend_via_validation_errors() {
+        // 1. Unknown via backend
+        let unknown = r#"
+backends:
+  - type: socks5
+    name: "a"
+    address: "127.0.0.1:10801"
+    via: "missing"
+"#;
+        let cfg: Config = serde_yaml::from_str(unknown).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("non-existent via target")
+        );
+
+        // 2. Self via
+        let self_ref = r#"
+backends:
+  - type: socks5
+    name: "a"
+    address: "127.0.0.1:10801"
+    via: "a"
+"#;
+        let cfg: Config = serde_yaml::from_str(self_ref).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot reference itself")
+        );
+
+        // 3. Cycle A -> B -> A
+        let cycle = r#"
+backends:
+  - type: socks5
+    name: "a"
+    address: "127.0.0.1:10801"
+    via: "b"
+  - type: socks5
+    name: "b"
+    address: "127.0.0.1:10802"
+    via: "a"
+"#;
+        let cfg: Config = serde_yaml::from_str(cycle).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cycle detected")
+        );
+
+        // 4. Direct backend with via
+        let direct = r#"
+backends:
+  - type: socks5
+    name: "b"
+    address: "127.0.0.1:10802"
+  - type: direct
+    name: "d"
+    via: "b"
+"#;
+        let cfg: Config = serde_yaml::from_str(direct).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("direct backend cannot specify 'via'")
+        );
+
+        // 5. UDS backend with via
+        let uds = r#"
+backends:
+  - type: socks5
+    name: "b"
+    address: "127.0.0.1:10802"
+  - type: socks5
+    name: "u"
+    address: "unix:///tmp/s5.sock"
+    via: "b"
+"#;
+        let cfg: Config = serde_yaml::from_str(uds).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("UDS backend cannot specify 'via'")
+        );
+
+        // 6. Cycle through a group: exit-a -> via: grp -> exit-a
+        let group_cycle = r#"
+backends:
+  - type: socks5
+    name: "exit-a"
+    address: "127.0.0.1:10801"
+    via: "grp"
+groups:
+  - name: "grp"
+    strategy: failover
+    members: ["exit-a"]
+"#;
+        let cfg: Config = serde_yaml::from_str(group_cycle).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cycle detected")
+        );
+
+        // 7. Valid via pointing to a backend group
+        let group_ok = r#"
+backends:
+  - type: socks5
+    name: "hop-1"
+    address: "127.0.0.1:10801"
+  - type: socks5
+    name: "hop-2"
+    address: "127.0.0.1:10802"
+  - type: socks5
+    name: "exit-a"
+    address: "127.0.0.1:10803"
+    via: "hop-group"
+groups:
+  - name: "hop-group"
+    strategy: failover
+    members: ["hop-1", "hop-2"]
+"#;
+        let cfg: Config = serde_yaml::from_str(group_ok).unwrap();
+        assert!(cfg.validate().is_ok());
     }
 }

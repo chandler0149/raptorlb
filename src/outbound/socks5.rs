@@ -26,8 +26,9 @@ pub async fn socks5h_connect(
     backend: &BackendInfo,
     target: &TargetAddr,
     timeout: Duration,
+    pool: Option<&crate::backend::BackendPool>,
 ) -> io::Result<BackendStream> {
-    let stream = crate::outbound::connect_endpoint(backend, timeout).await?;
+    let stream = crate::outbound::connect_endpoint(backend, timeout, pool).await?;
     let stream = socks5h_authenticate(stream, backend).await?;
     socks5h_connect_target(stream, target).await
 }

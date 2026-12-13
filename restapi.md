@@ -39,6 +39,11 @@ Returns the comprehensive real-time status of the proxy, including memory usage,
       "address": "12.34.56.78:1080",
       "healthy": true,
       "latency_ms": 145,
+      "ewma_latency_ms": 138,
+      "circuit_open": false,
+      "total_checks": 100,
+      "successful_checks": 98,
+      "health_rate": 0.98,
       "active_connections": 10,
       "tx_bytes": 1048576,
       "rx_bytes": 2097152,
@@ -93,6 +98,40 @@ Enables a specific backend node by name.
 Disables a specific backend node by name. Disabled backends will immediately stop receiving new connections, but active connections are not forcefully dropped.
 
 **Response:** `200 OK` or `404 Not Found`
+
+### GET `/api/connections`
+Lists all currently active relayed connections (client IP, inbound, protocol, target, backend, duration, bytes up/down).
+
+**Response:**
+```json
+{
+  "total": 1,
+  "connections": [
+    {
+      "id": 42,
+      "client": "192.168.1.10",
+      "inbound": "SOCKS5 (0.0.0.0:1081)",
+      "protocol": "SOCKS5",
+      "target": "example.com:443",
+      "backend": "us-east-1",
+      "started_at": "2026-12-12T05:40:00Z",
+      "duration_secs": 18,
+      "bytes_up": 4096,
+      "bytes_down": 65536
+    }
+  ]
+}
+```
+
+### POST `/api/connections/{id}/kill`
+Immediately terminates an active connection by ID.
+
+**Response:** `200 OK` (`{"killed": true, "id": 42}`) or `404 Not Found`
+
+### POST `/api/connections/kill_all`
+Immediately terminates all active relayed connections.
+
+**Response:** `200 OK` (`{"killed": 12}`)
 
 ---
 

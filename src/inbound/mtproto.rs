@@ -82,17 +82,15 @@ impl<S: crate::relay::AsRawStreamRef> crate::relay::AsRawStreamRef for PeekStrea
 }
 
 pub fn parse_mtproto_secret(secret_hex: &str) -> anyhow::Result<[u8; MTPROTO_SECRET_BYTES]> {
-    let mut secret = [0u8; MTPROTO_SECRET_BYTES];
-    let decoded = (0..secret_hex.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(&secret_hex[i..i + 2], 16).ok())
-        .collect::<Vec<u8>>();
-    if decoded.len() == MTPROTO_SECRET_BYTES {
-        secret.copy_from_slice(&decoded);
-        Ok(secret)
-    } else {
-        anyhow::bail!("Invalid mtproto secret length, must be 32 hex chars")
+    if secret_hex.len() != MTPROTO_SECRET_BYTES * 2 || !secret_hex.is_ascii() {
+        anyhow::bail!("Invalid mtproto secret length, must be 32 ASCII hex chars");
     }
+    let mut secret = [0u8; MTPROTO_SECRET_BYTES];
+    for i in 0..MTPROTO_SECRET_BYTES {
+        secret[i] = u8::from_str_radix(&secret_hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| anyhow::anyhow!("Invalid hex character in mtproto secret"))?;
+    }
+    Ok(secret)
 }
 
 pub async fn serve_mtproto_stream_prebuilt<S>(
@@ -147,7 +145,7 @@ where
     // Wait, MTProto handles its own FakeTLS, but if standard TLS is configured...
     // Usually MTProto is used directly. We'll support both.
 
-    let mut peek_buf = [0u8; 1024];
+    let mut peek_buf = [0u8; 4096];
     let mut peek_len = 0;
     while peek_len < 64 {
         let n = stream.read(&mut peek_buf[peek_len..]).await?;
@@ -180,9 +178,10 @@ where
             peek_len += n;
         }
 
-        if let Some(parsed) = parse_tls_auth_material(&peek_buf[..peek_len], true, 300) {
+        let hello_slice = &peek_buf[..total_hello_len];
+        if let Some(parsed) = parse_tls_auth_material(hello_slice, true, 300) {
             if let Some(validation) =
-                validate_tls_secret_candidate(&parsed, &peek_buf[..peek_len], &secret)
+                validate_tls_secret_candidate(&parsed, hello_slice, &secret)
             {
                 matched_tls_validation = Some(validation);
             }
@@ -219,16 +218,17 @@ where
         let mut handshake = [0u8; HANDSHAKE_LEN];
         handshake.copy_from_slice(&handshake_bytes);
 
-        let (backend_stream, chosen_traffic, target_addr, validation) = connect_and_proxy(
-            &handshake,
-            secret,
-            pool.clone(),
-            stats.clone(),
-            local_filter_manager.clone(),
-            true,
-            route_idx,
-        )
-        .await?;
+        let (backend_stream, chosen_traffic, backend_name, target_addr, validation) =
+            connect_and_proxy(
+                &handshake,
+                secret,
+                pool.clone(),
+                stats.clone(),
+                local_filter_manager.clone(),
+                true,
+                route_idx,
+            )
+            .await?;
 
         let client_combined = CombinedStream::new(
             CryptoReader::new(fake_tls_reader, validation.decryptor),
@@ -239,6 +239,7 @@ where
             client_combined,
             backend_stream,
             chosen_traffic,
+            backend_name,
             Some(stats),
             client_id,
             &target_addr,
@@ -264,16 +265,17 @@ where
         let mut handshake = [0u8; HANDSHAKE_LEN];
         handshake.copy_from_slice(&peek_buf[..HANDSHAKE_LEN]);
 
-        let (backend_stream, chosen_traffic, target_addr, validation) = connect_and_proxy(
-            &handshake,
-            secret,
-            pool.clone(),
-            stats.clone(),
-            local_filter_manager.clone(),
-            false,
-            route_idx,
-        )
-        .await?;
+        let (backend_stream, chosen_traffic, backend_name, target_addr, validation) =
+            connect_and_proxy(
+                &handshake,
+                secret,
+                pool.clone(),
+                stats.clone(),
+                local_filter_manager.clone(),
+                false,
+                route_idx,
+            )
+            .await?;
 
         let peek_stream = PeekStream::new(stream, peek_buf[HANDSHAKE_LEN..peek_len].to_vec());
         let (read_half, write_half) = tokio::io::split(peek_stream);
@@ -286,6 +288,7 @@ where
             client_combined,
             backend_stream,
             chosen_traffic,
+            backend_name,
             Some(stats),
             client_id,
             &target_addr,
@@ -307,6 +310,7 @@ async fn connect_and_proxy(
 ) -> anyhow::Result<(
     crate::outbound::BackendStream,
     std::sync::Arc<crate::backend::TrafficCounters>,
+    Arc<str>,
     TargetAddr,
     mtproto_server::handshake::MtprotoCandidateValidation,
 )> {
@@ -338,7 +342,7 @@ async fn connect_and_proxy(
     )
     .ok_or_else(|| anyhow::anyhow!("Invalid MTProto handshake"))?;
 
-    let dc_idx = validation.dc_idx.abs();
+    let dc_idx = validation.dc_idx.unsigned_abs();
 
     // Map DC index to IP using canonical Telegram datacenter addresses.
     let dc_array_idx = (dc_idx as usize)
@@ -360,7 +364,7 @@ async fn connect_and_proxy(
         anyhow::bail!("MTProto connection blocked by filter");
     }
 
-    let (mut backend_stream, chosen_traffic) =
+    let (mut backend_stream, chosen_traffic, backend_name) =
         crate::router::route_and_connect(&pool, &target_addr, route_idx).await?;
 
     let (nonce, tg_encryptor, tg_decryptor) = generate_and_encrypt_tg_nonce(
@@ -378,7 +382,13 @@ async fn connect_and_proxy(
     let wrapped_backend =
         crate::outbound::BackendStream::boxed(Box::pin(CombinedStream::new(tg_reader, tg_writer)));
 
-    Ok((wrapped_backend, chosen_traffic, target_addr, validation))
+    Ok((
+        wrapped_backend,
+        chosen_traffic,
+        backend_name,
+        target_addr,
+        validation,
+    ))
 }
 
 fn generate_and_encrypt_tg_nonce(

@@ -41,13 +41,16 @@ pub(super) fn drain_pool(rx: &flume::Receiver<BackendStream>) {
 
 /// Allocate and pre-authenticate a single pooled backend connection.
 #[inline]
-async fn allocate_backend_resource(info: &BackendInfo) -> std::io::Result<BackendStream> {
+async fn allocate_backend_resource(
+    info: &BackendInfo,
+    pool: &BackendPool,
+) -> std::io::Result<BackendStream> {
     let start = std::time::Instant::now();
 
     let connect = if info.is_anytls() {
-        crate::outbound::anytls::anytls_connect_fresh(info).await
+        crate::outbound::anytls::anytls_connect_fresh(info, Some(pool)).await
     } else {
-        crate::outbound::connect_endpoint(info, Duration::from_secs(10)).await
+        crate::outbound::connect_endpoint(info, Duration::from_secs(10), Some(pool)).await
     };
 
     let mut stream = match connect {
@@ -76,40 +79,26 @@ pub(super) async fn refill_pool_task(
     info: BackendInfo,
     tx: flume::Sender<BackendStream>,
     rx: flume::Receiver<BackendStream>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
     mut rt_chg_signal: tokio::sync::watch::Receiver<u64>,
+    pool: BackendPool,
 ) {
-    if info.is_direct() {
+    if info.is_direct() || info.pool_size == 0 {
         return;
     }
 
     let mut join_set = tokio::task::JoinSet::new();
     let target = info.pool_size.max(1);
-    let mut pending_stream: Option<BackendStream> = None;
 
     loop {
-        if let Some(stream) = pending_stream.take() {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                res = rt_chg_signal.changed() => {
-                    if res.is_err() { return; }
-                    drain_pool(&rx);
-                    join_set.abort_all();
-                    tracing::info!(backend = %info.name, "connection pool drained due to route change");
-                }
-                res = tx.send_async(stream) => {
-                    if res.is_err() { return; }
-                    tracing::trace!(backend = %info.name, "pool refilled");
-                }
-            }
-            continue;
-        }
-
-        while join_set.len() < target {
+        // Only spawn enough concurrent connects to reach `target` (never 2 * target idle sockets).
+        let needed = target.saturating_sub(tx.len() + join_set.len());
+        for _ in 0..needed {
             let info = info.clone();
+            let pool = pool.clone();
             join_set.spawn(async move {
-                let res = allocate_backend_resource(&info).await;
+                let res = allocate_backend_resource(&info, &pool).await;
                 if res.is_err() {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
@@ -126,16 +115,14 @@ pub(super) async fn refill_pool_task(
                 join_set.abort_all();
                 tracing::info!(backend = %info.name, "connection pool drained due to route change");
             }
-            Some(res) = join_set.join_next() => {
+            Some(res) = join_set.join_next(), if !join_set.is_empty() => {
                 match res {
                     Ok(Ok(stream)) => {
                         match tx.try_send(stream) {
                             Ok(()) => {
                                 tracing::trace!(backend = %info.name, "pool refilled");
                             }
-                            Err(flume::TrySendError::Full(stream)) => {
-                                pending_stream = Some(stream);
-                            }
+                            Err(flume::TrySendError::Full(_)) => {}
                             Err(flume::TrySendError::Disconnected(_)) => return,
                         }
                     }
@@ -148,6 +135,7 @@ pub(super) async fn refill_pool_task(
                     Err(_) => {}
                 }
             }
+            _ = notify.notified() => {}
         }
     }
 }
