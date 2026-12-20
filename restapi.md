@@ -61,6 +61,17 @@ Returns the comprehensive real-time status of the proxy, including memory usage,
     "rss": 15432000,
     "vmsize": 20045000
   },
+  "system": {
+    "pid": 12345,
+    "uptime_secs": 86420,
+    "open_fds": 128,
+    "max_fds": 65536,
+    "threads": 8,
+    "load_avg": [0.42, 0.35, 0.28],
+    "vol_ctx_switches": 142050,
+    "invol_ctx_switches": 3120,
+    "version": "1.5.2-abcdef"
+  },
   "inbounds": [
     {
       "name": "SOCKS5 (127.0.0.1:1080)",
@@ -98,6 +109,30 @@ Enables a specific backend node by name.
 Disables a specific backend node by name. Disabled backends will immediately stop receiving new connections, but active connections are not forcefully dropped.
 
 **Response:** `200 OK` or `404 Not Found`
+
+### POST `/api/groups/{name}/reorder`
+Reorders the failover member priority of a routing group dynamically (and persists the order to SQLite when `run_dir` is configured). Any existing members not listed in `order` remain appended in their previous order.
+
+**Payload:**
+```json
+{
+  "order": ["member-2", "member-1", "member-3"]
+}
+```
+
+**Response:** `200 OK` (`{"status": "ok", "group": "telegram-group", "order": ["member-2", "member-1", "member-3"]}`) or `404 Not Found`
+
+### POST `/api/failover/reorder`
+Reorders the global default fallback (`failover_order`) priority dynamically (and persists the order to SQLite when `run_dir` is configured).
+
+**Payload:**
+```json
+{
+  "order": ["global-fallback", "local-socks5-uds"]
+}
+```
+
+**Response:** `200 OK` (`{"status": "ok", "order": ["global-fallback", "local-socks5-uds"]}`)
 
 ### GET `/api/connections`
 Lists all currently active relayed connections (client IP, inbound, protocol, target, backend, duration, bytes up/down).

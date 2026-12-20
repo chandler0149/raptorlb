@@ -88,6 +88,8 @@ pub struct BackendInfo {
     pub via: Option<String>,
     /// Pre-resolved route index in `BackendPool::route_caches` for lock-free dialing through `via`.
     pub via_route_idx: Option<usize>,
+    /// Optional per-backend health check overrides (omitted fields inherit global `health_check`).
+    pub health_check: Option<crate::config::BackendHealthCheckConfig>,
 }
 
 impl std::fmt::Debug for BackendInfo {
@@ -280,6 +282,7 @@ impl BackendInfo {
             hooks: cfg.hooks.clone(),
             via: cfg.via.clone(),
             via_route_idx: None,
+            health_check: cfg.health_check.clone(),
         })
     }
 

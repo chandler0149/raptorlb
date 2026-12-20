@@ -533,6 +533,7 @@ mod tests {
             enabled: Some(true),
             force_healthy: true,
             via: None,
+            health_check: None,
         };
         let (_tx, rx) = tokio::sync::watch::channel(0u64);
         let pool = BackendPool::new(

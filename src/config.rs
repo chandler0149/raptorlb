@@ -532,6 +532,27 @@ pub struct BackendConfig {
     /// Optional name of another backend or group to dial through (chained proxy).
     #[serde(default)]
     pub via: Option<String>,
+    /// Optional per-backend health check policy overrides (omitted fields inherit global `health_check`).
+    #[serde(default)]
+    pub health_check: Option<BackendHealthCheckConfig>,
+}
+
+/// Optional per-backend health check policy overrides.
+/// Any field left as `None` inherits the global `health_check` setting.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct BackendHealthCheckConfig {
+    /// Override interval between health checks in seconds.
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    /// Override timeout for a single health check in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Override HTTP/HTTPS URL target to probe through this backend.
+    #[serde(default)]
+    pub check_target: Option<String>,
+    /// Override whether health checks prefer a pooled connection before falling back to fresh.
+    #[serde(default)]
+    pub use_pool: Option<bool>,
 }
 
 fn default_unhealthy_threshold() -> u32 {
@@ -558,6 +579,10 @@ pub struct HealthCheckConfig {
     /// Target host:port to probe through each backend.
     #[serde(default = "default_check_target")]
     pub check_target: String,
+    /// Whether health checks prefer a pooled connection (to rotate/refresh idle pools)
+    /// before falling back to a fresh connection (default: true).
+    #[serde(default = "default_health_check_use_pool")]
+    pub use_pool: bool,
 }
 
 impl Default for HealthCheckConfig {
@@ -566,6 +591,7 @@ impl Default for HealthCheckConfig {
             interval_secs: default_interval(),
             timeout_secs: default_timeout(),
             check_target: default_check_target(),
+            use_pool: default_health_check_use_pool(),
         }
     }
 }
@@ -578,6 +604,9 @@ fn default_timeout() -> u64 {
 }
 fn default_check_target() -> String {
     "http://www.gstatic.com/generate_204".to_string()
+}
+fn default_health_check_use_pool() -> bool {
+    true
 }
 
 /// Web status dashboard configuration.
@@ -738,6 +767,27 @@ impl Config {
                     anyhow::bail!("{}: unknown backend type '{}'", label, other);
                 }
             }
+
+            if let Some(ref hc) = backend.health_check {
+                if hc.interval_secs == Some(0) {
+                    anyhow::bail!("{}: health_check.interval_secs must be greater than 0", label);
+                }
+                if hc.timeout_secs == Some(0) {
+                    anyhow::bail!("{}: health_check.timeout_secs must be greater than 0", label);
+                }
+                if let Some(ref target) = hc.check_target {
+                    if target.trim().is_empty() {
+                        anyhow::bail!("{}: health_check.check_target must not be empty", label);
+                    }
+                }
+            }
+        }
+
+        if self.health_check.interval_secs == 0 {
+            anyhow::bail!("health_check.interval_secs must be greater than 0");
+        }
+        if self.health_check.timeout_secs == 0 {
+            anyhow::bail!("health_check.timeout_secs must be greater than 0");
         }
 
         // Validate groups — members can be backends OR other groups (nested).
@@ -1036,6 +1086,7 @@ mod tests {
                     enabled: None,
                     force_healthy: false,
                     via: None,
+                    health_check: None,
                 },
                 BackendConfig {
                     unhealthy_threshold: 1,
@@ -1054,6 +1105,7 @@ mod tests {
                     enabled: None,
                     force_healthy: false,
                     via: None,
+                    health_check: None,
                 },
             ],
             groups: vec![GroupConfig {
@@ -1100,6 +1152,7 @@ mod tests {
                 enabled: None,
                 force_healthy: false,
                 via: None,
+                health_check: None,
             }],
             groups: vec![
                 GroupConfig {
@@ -1161,6 +1214,7 @@ mod tests {
                     enabled: None,
                     force_healthy: false,
                     via: None,
+                    health_check: None,
                 },
                 BackendConfig {
                     unhealthy_threshold: 1,
@@ -1179,6 +1233,7 @@ mod tests {
                     enabled: None,
                     force_healthy: false,
                     via: None,
+                    health_check: None,
                 },
             ],
             groups: vec![
@@ -1651,5 +1706,86 @@ groups:
 "#;
         let cfg: Config = serde_yaml::from_str(group_ok).unwrap();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_backend_individual_health_check_config_and_validation() {
+        let yaml = r#"
+backends:
+  - type: socks5
+    name: "custom-hc"
+    address: "127.0.0.1:10801"
+    health_check:
+      interval_secs: 30
+      timeout_secs: 8
+      check_target: "https://cp.cloudflare.com/generate_204"
+      use_pool: false
+  - type: socks5
+    name: "partial-hc"
+    address: "127.0.0.1:10802"
+    health_check:
+      interval_secs: 20
+  - type: socks5
+    name: "default-hc"
+    address: "127.0.0.1:10803"
+health_check:
+  interval_secs: 10
+  timeout_secs: 5
+  check_target: "http://www.gstatic.com/generate_204"
+  use_pool: true
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.validate().is_ok());
+
+        let hc0 = cfg.backends[0].health_check.as_ref().unwrap();
+        assert_eq!(hc0.interval_secs, Some(30));
+        assert_eq!(hc0.timeout_secs, Some(8));
+        assert_eq!(
+            hc0.check_target.as_deref(),
+            Some("https://cp.cloudflare.com/generate_204")
+        );
+        assert_eq!(hc0.use_pool, Some(false));
+
+        let hc1 = cfg.backends[1].health_check.as_ref().unwrap();
+        assert_eq!(hc1.interval_secs, Some(20));
+        assert_eq!(hc1.timeout_secs, None);
+        assert_eq!(hc1.check_target, None);
+        assert_eq!(hc1.use_pool, None);
+
+        assert!(cfg.backends[2].health_check.is_none());
+
+        // Invalid: interval_secs == 0
+        let bad_interval = r#"
+backends:
+  - type: socks5
+    name: "bad"
+    address: "127.0.0.1:10801"
+    health_check:
+      interval_secs: 0
+"#;
+        let cfg: Config = serde_yaml::from_str(bad_interval).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("interval_secs must be greater than 0")
+        );
+
+        // Invalid: empty check_target
+        let bad_target = r#"
+backends:
+  - type: socks5
+    name: "bad"
+    address: "127.0.0.1:10801"
+    health_check:
+      check_target: "   "
+"#;
+        let cfg: Config = serde_yaml::from_str(bad_target).unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("check_target must not be empty")
+        );
     }
 }

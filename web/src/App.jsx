@@ -25,6 +25,8 @@ function App() {
   const [liveConnections, setLiveConnections] = useState([]);
   const [connSearch, setConnSearch] = useState('');
   const [isKillingAll, setIsKillingAll] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [isOffline, setIsOffline] = useState(() => !navigator.onLine);
 
   const previousInboundsRef = useRef({});
   const previousBackendsRef = useRef({});
@@ -32,10 +34,23 @@ function App() {
   const [inboundSpeeds, setInboundSpeeds] = useState({});
   const [backendSpeeds, setBackendSpeeds] = useState({});
 
-  // CPU & Memory history for line charts
+  // CPU, Memory & FD history for line charts
   const previousCpuRef = useRef(null);
   const [cpuHistory, setCpuHistory] = useState(() => Array(30).fill({ time: '', cpu: 0 }));
   const [memHistory, setMemHistory] = useState(() => Array(30).fill({ time: '', rss: 0 }));
+  const [fdHistory, setFdHistory] = useState(() => Array(30).fill({ time: '', fds: 0 }));
+
+  const formatUptime = (totalSecs) => {
+    if (totalSecs == null) return '—';
+    const d = Math.floor(totalSecs / 86400);
+    const h = Math.floor((totalSecs % 86400) / 3600);
+    const m = Math.floor((totalSecs % 3600) / 60);
+    const s = totalSecs % 60;
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  };
 
   // Sync API host to localStorage
   const handleApiHostChange = (e) => {
@@ -208,6 +223,11 @@ function App() {
         setMemHistory(h => pushHistory(h, { time: timeLabel, rss: json.memory.rss }));
       }
 
+      // Open FDs history
+      if (json.system) {
+        setFdHistory(h => pushHistory(h, { time: timeLabel, fds: json.system.open_fds || 0 }));
+      }
+
       lastFetchTimeRef.current = now;
       
       setData(json);
@@ -226,6 +246,37 @@ function App() {
     const interval = setInterval(fetchStatus, 1000);
     return () => clearInterval(interval);
   }, [apiHost]);
+
+  // PWA install prompt & online/offline listeners
+  useEffect(() => {
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    const onAppInstalled = () => setInstallPrompt(null);
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    try {
+      await installPrompt.userChoice;
+    } catch (_) {}
+    setInstallPrompt(null);
+  };
 
   // Toggle backend enabled state
   const handleToggleBackend = async (name, currentEnabled) => {
@@ -259,6 +310,84 @@ function App() {
       fetchStatus();
     } catch (err) {
     }
+  };
+
+  const getNodeName = (node) => (node.type === 'group' ? node.name : node.status.name);
+
+  const handleReorderGlobalFailover = async (fromIndex, toIndex) => {
+    if (!data?.tree || toIndex < 0 || toIndex >= data.tree.length) return;
+    const nextTree = [...data.tree];
+    const [moved] = nextTree.splice(fromIndex, 1);
+    nextTree.splice(toIndex, 0, moved);
+    const newOrder = nextTree.map(getNodeName);
+
+    // Optimistic UI update
+    setData(prev => (prev ? { ...prev, tree: nextTree } : prev));
+    try {
+      const host = apiHost.replace(/\/$/, '');
+      const res = await fetch(`${host}/api/failover/reorder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: newOrder }),
+      });
+      if (!res.ok) throw new Error('Failed to reorder global failover order');
+      fetchStatus();
+    } catch (err) {
+      setError(err.message);
+      fetchStatus();
+    }
+  };
+
+  const handleReorderGroupMembers = async (groupName, members, fromIndex, toIndex) => {
+    if (!members || toIndex < 0 || toIndex >= members.length) return;
+    const nextMembers = [...members];
+    const [moved] = nextMembers.splice(fromIndex, 1);
+    nextMembers.splice(toIndex, 0, moved);
+    const newOrder = nextMembers.map(getNodeName);
+
+    try {
+      const host = apiHost.replace(/\/$/, '');
+      const res = await fetch(`${host}/api/groups/${encodeURIComponent(groupName)}/reorder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: newOrder }),
+      });
+      if (!res.ok) throw new Error(`Failed to reorder group ${groupName}`);
+      fetchStatus();
+    } catch (err) {
+      setError(err.message);
+      fetchStatus();
+    }
+  };
+
+  const renderReorderControls = (reorderCtx) => {
+    if (!reorderCtx || reorderCtx.total <= 1) return null;
+    const { index, total, onMoveUp, onMoveDown } = reorderCtx;
+    return (
+      <div className="reorder-controls" onClick={(e) => e.stopPropagation()}>
+        <span className="priority-badge" title={`Failover priority #${index + 1}`}>#{index + 1}</span>
+        <button
+          type="button"
+          className="reorder-btn"
+          disabled={index === 0}
+          onClick={onMoveUp}
+          title="Move higher priority"
+          aria-label="Move higher priority"
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          className="reorder-btn"
+          disabled={index === total - 1}
+          onClick={onMoveDown}
+          title="Move lower priority"
+          aria-label="Move lower priority"
+        >
+          ↓
+        </button>
+      </div>
+    );
   };
 
   const fetchFilterData = async () => {
@@ -437,7 +566,7 @@ function App() {
   });
 
   // Render a backend card helper
-  const renderBackendCard = (b) => {
+  const renderBackendCard = (b, reorderControls = null) => {
     const totalRequests = b.pool_hits + b.pool_misses + b.pool_stale;
     const hitRate = totalRequests > 0 ? ((b.pool_hits / totalRequests) * 100).toFixed(1) + '% hit rate' : 'no requests yet';
 
@@ -453,6 +582,7 @@ function App() {
         <div className="card-header" onClick={() => toggleExpand(b.name)} style={{ cursor: 'pointer', paddingBottom: isExpanded ? '1rem' : '0' }}>
           <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
             <div className="card-name" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {reorderControls}
               <span data-tooltip={b.name} style={{ display: 'inline-flex', flex: '0 1 auto', minWidth: 0 }}>
                 <span className="truncate-text" title={b.name} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name}</span>
               </span>
@@ -645,24 +775,31 @@ function App() {
   };
 
   // Helper to render tree/routing nodes
-  const renderTreeItem = (item, index) => {
+  const renderTreeItem = (item, index, reorderCtx = null) => {
+    const reorderControls = renderReorderControls(reorderCtx);
+
     if (item.type === 'backend') {
       return (
         <div key={`tree-${item.status.name}-${index}`} className="tree-node-wrapper">
-          {renderBackendCard(item.status)}
+          {renderBackendCard(item.status, reorderControls)}
         </div>
       );
     } else if (item.type === 'group') {
-      // Sort members by data usage descending
-      const sortedMembers = [...(item.members || [])].sort((a, b) => getUsage(b) - getUsage(a));
+      const isFailoverGroup = item.strategy === 'failover';
+      // Preserve actual failover priority order for failover groups; sort other strategies by data usage descending
+      const displayMembers = isFailoverGroup
+        ? [...(item.members || [])]
+        : [...(item.members || [])].sort((a, b) => getUsage(b) - getUsage(a));
 
       const groupId = `group-${item.name}`;
       const isExpanded = expandedItems.has(groupId);
+      const canReorderMembers = isFailoverGroup && !backendSearch.trim() && displayMembers.length > 1;
 
       return (
         <div key={`tree-${item.name}-${index}`} className="tree-node-wrapper">
           <div className={`tree-group-card ${!item.enabled ? 'group-disabled' : ''} ${isExpanded ? 'expanded' : 'collapsed'}`}>
             <div className="card-header" onClick={() => toggleExpand(groupId)} style={{ alignItems: 'center', cursor: 'pointer', display: 'flex', gap: '8px' }}>
+              {reorderControls}
               <div className="card-name" style={{ fontSize: '1.15rem', display: 'flex', flex: '1', minWidth: 0 }}>
                 <span data-tooltip={`Group: ${item.name}`} style={{ display: 'inline-flex', flex: '0 1 auto', minWidth: 0 }}>
                   <span className="truncate-text" title={`Group: ${item.name}`} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -687,7 +824,20 @@ function App() {
           </div>
           {isExpanded && (
             <div className="tree-group-children">
-              {sortedMembers.map((m, i) => renderTreeItem(m, i))}
+              {displayMembers.map((m, i) =>
+                renderTreeItem(
+                  m,
+                  i,
+                  canReorderMembers
+                    ? {
+                        index: i,
+                        total: displayMembers.length,
+                        onMoveUp: () => handleReorderGroupMembers(item.name, displayMembers, i, i - 1),
+                        onMoveDown: () => handleReorderGroupMembers(item.name, displayMembers, i, i + 1),
+                      }
+                    : null
+                )
+              )}
             </div>
           )}
         </div>
@@ -715,12 +865,29 @@ function App() {
               placeholder="e.g. http://localhost:9090"
             />
           </div>
+          {installPrompt && (
+            <button
+              type="button"
+              onClick={handleInstallPwa}
+              className="tab-btn active"
+              style={{ padding: '6px 12px', fontSize: '0.82rem', whiteSpace: 'nowrap' }}
+              title="Install RaptorLB Dashboard as a standalone app"
+            >
+              📲 Install App
+            </button>
+          )}
           <div className="refresh-badge">
-            <span className="refresh-dot"></span>
-            Auto-refresh (5s)
+            <span className="refresh-dot" style={isOffline ? { background: 'var(--accent-red)' } : undefined}></span>
+            {isOffline ? 'Offline (Cached)' : 'Auto-refresh (1s)'}
           </div>
         </div>
       </div>
+
+      {isOffline && (
+        <div style={{ background: 'rgba(255, 167, 38, 0.12)', border: '1px solid #ffa726', padding: '0.85rem 1rem', borderRadius: '12px', color: '#ffa726', fontSize: '0.88rem' }}>
+          📡 You are currently offline — showing cached app shell. Live metrics will resume automatically when back online.
+        </div>
+      )}
 
       {/* Error alert */}
       {error && (
@@ -836,6 +1003,56 @@ function App() {
           </div>
           <div className="summary-card-subtext">
             VM: {data?.memory?.vmsize ? formatBytes(data.memory.vmsize) : 'N/A'}
+          </div>
+        </div>
+
+        {/* System Runtime & Open FDs */}
+        <div className="summary-card">
+          <div className="summary-card-header">
+            <span className="summary-card-title">Open FDs & Runtime</span>
+            <span className="summary-card-icon">📂</span>
+          </div>
+          <div className="summary-card-value" style={{ display: 'flex', alignItems: 'baseline', gap: '6px', flexWrap: 'wrap' }}>
+            <span style={{
+              color: data?.system?.max_fds && (data.system.open_fds / data.system.max_fds) >= 0.9
+                ? 'var(--accent-red)'
+                : data?.system?.max_fds && (data.system.open_fds / data.system.max_fds) >= 0.75
+                  ? '#ffa726'
+                  : undefined
+            }}>
+              {data?.system?.open_fds != null ? data.system.open_fds.toLocaleString() : 'N/A'}
+            </span>
+            {data?.system?.max_fds != null && (
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 500 }}>
+                / {data.system.max_fds.toLocaleString()}
+              </span>
+            )}
+          </div>
+          <div style={{ height: '50px', marginTop: '4px' }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={fdHistory}>
+                <Line type="monotone" dataKey="fds" stroke="#26c6da" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <YAxis hide domain={[0, 'auto']} />
+                <Tooltip
+                  contentStyle={{ backgroundColor: 'rgba(0,0,0,0.8)', border: 'none', borderRadius: '4px', fontSize: '0.75rem', color: '#fff' }}
+                  formatter={(value) => `${value} FDs`}
+                  labelFormatter={() => ''}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="summary-card-subtext" style={{ flexWrap: 'wrap', gap: '6px' }}>
+            <span>Threads: {data?.system?.threads || '?'}</span>
+            <span>•</span>
+            <span>Up: {formatUptime(data?.system?.uptime_secs)}</span>
+            {data?.system?.load_avg && (
+              <>
+                <span>•</span>
+                <span title="System Load Average (1m / 5m / 15m)">
+                  Load: {data.system.load_avg.map(v => v.toFixed(2)).join(' ')}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -1201,7 +1418,19 @@ function App() {
               const filteredItem = filterTree(item, searchRegex);
               if (!filteredItem) return null;
 
-              return renderTreeItem(filteredItem, index);
+              const canReorderGlobal = activeTab === 'all' && !backendSearch.trim() && (data?.tree?.length || 0) > 1;
+              return renderTreeItem(
+                filteredItem,
+                index,
+                canReorderGlobal
+                  ? {
+                      index,
+                      total: data.tree.length,
+                      onMoveUp: () => handleReorderGlobalFailover(index, index - 1),
+                      onMoveDown: () => handleReorderGlobalFailover(index, index + 1),
+                    }
+                  : null
+              );
             })}
             {(!data?.tree || data.tree.length === 0) && (
               <div className="empty-state">No routing hierarchy configured</div>

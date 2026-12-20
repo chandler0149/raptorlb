@@ -105,6 +105,9 @@ impl BackendPool {
     ) -> anyhow::Result<Self> {
         let mut persisted_states = std::collections::HashMap::new();
         let mut group_states = std::collections::HashMap::new();
+        let mut group_orders: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut persisted_failover_order: Option<Vec<String>> = None;
 
         let mut db_conn = None;
         if let Some(ref path) = db_path {
@@ -141,6 +144,9 @@ impl BackendPool {
                     }
                 }
             }
+            let (loaded_group_orders, loaded_failover_order) = load_persisted_orders(&conn);
+            group_orders = loaded_group_orders;
+            persisted_failover_order = loaded_failover_order;
         } else if db_path.is_some() {
             tracing::warn!(
                 "Failed to open {} for reading backend states",
@@ -200,8 +206,16 @@ impl BackendPool {
             }
         }
 
-        let (groups, failover_order) =
+        let (mut groups, mut failover_order) =
             build_groups_and_failover_order(&entries, &dynamic_group_configs, failover_order_cfg);
+
+        apply_persisted_orders(
+            &mut groups,
+            &mut failover_order,
+            &entries,
+            &group_orders,
+            persisted_failover_order.as_deref(),
+        );
 
         let (cached_subgroups, cached_unhealthy) =
             calculate_candidates(&entries, &groups, &failover_order);
@@ -340,6 +354,9 @@ impl BackendPool {
     ) -> anyhow::Result<(usize, usize, usize)> {
         let mut persisted_states = std::collections::HashMap::new();
         let mut group_states = std::collections::HashMap::new();
+        let mut group_orders: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut persisted_failover_order: Option<Vec<String>> = None;
         if let Some(ref path) = self.db_path {
             if let Ok(conn) = rusqlite::Connection::open(path) {
                 if let Ok(mut stmt) = conn.prepare("SELECT name, enabled FROM backend_state") {
@@ -360,6 +377,9 @@ impl BackendPool {
                         }
                     }
                 }
+                let (loaded_group_orders, loaded_failover_order) = load_persisted_orders(&conn);
+                group_orders = loaded_group_orders;
+                persisted_failover_order = loaded_failover_order;
             }
         }
 
@@ -494,8 +514,16 @@ impl BackendPool {
             }
         }
 
-        let (groups, failover_order) =
+        let (mut groups, mut failover_order) =
             build_groups_and_failover_order(&new_entries, &dynamic_group_configs, failover_order_cfg);
+
+        apply_persisted_orders(
+            &mut groups,
+            &mut failover_order,
+            &new_entries,
+            &group_orders,
+            persisted_failover_order.as_deref(),
+        );
 
         let (cached_subgroups, cached_unhealthy) =
             calculate_candidates(&new_entries, &groups, &failover_order);
@@ -907,6 +935,103 @@ impl BackendPool {
         Ok(found)
     }
 
+    /// Reorder the members of a group according to `desired_order` (by member name).
+    /// Any existing members not listed in `desired_order` remain appended in their previous order.
+    /// Returns `Ok(Some(canonical_order))` if the group exists, or `Ok(None)` if not found.
+    pub async fn reorder_group_members(
+        &self,
+        name: &str,
+        desired_order: &[String],
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let mut guard = self.inner.write().await;
+        let Some(pos) = guard.groups.iter().position(|g| g.name == name) else {
+            return Ok(None);
+        };
+
+        let group_names: Vec<String> = guard.groups.iter().map(|g| g.name.clone()).collect();
+        let entry_names: Vec<String> = guard.entries.iter().map(|e| e.info.name.clone()).collect();
+
+        let canonical_order = apply_group_member_order(
+            &mut guard.groups[pos],
+            desired_order,
+            &entry_names,
+            &group_names,
+        );
+
+        let name_clone = name.to_string();
+        let order_clone = canonical_order.clone();
+        let db_path_clone = self.db_path.clone();
+        if db_path_clone.is_some() {
+            tokio::task::spawn_blocking(move || {
+                if let Some(path) = db_path_clone {
+                    if let Ok(conn) = rusqlite::Connection::open(&path) {
+                        let _ = conn.execute(
+                            "CREATE TABLE IF NOT EXISTS group_order (name TEXT PRIMARY KEY, order_json TEXT)",
+                            [],
+                        );
+                        if let Ok(json) = serde_json::to_string(&order_clone) {
+                            if let Err(e) = conn.execute(
+                                "INSERT OR REPLACE INTO group_order (name, order_json) VALUES (?1, ?2)",
+                                rusqlite::params![name_clone, json],
+                            ) {
+                                tracing::error!("Failed to save group order for {}: {}", name_clone, e);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        drop(guard);
+        self.recalculate_candidates().await;
+        Ok(Some(canonical_order))
+    }
+
+    /// Reorder the global default failover order according to `desired_order` (by group or backend name).
+    /// Any existing targets not listed in `desired_order` remain appended in their previous order.
+    pub async fn reorder_failover_order(
+        &self,
+        desired_order: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        let mut guard = self.inner.write().await;
+        let group_names: Vec<String> = guard.groups.iter().map(|g| g.name.clone()).collect();
+        let entry_names: Vec<String> = guard.entries.iter().map(|e| e.info.name.clone()).collect();
+
+        let canonical_order = apply_failover_target_order(
+            &mut guard.failover_order,
+            desired_order,
+            &entry_names,
+            &group_names,
+        );
+
+        let order_clone = canonical_order.clone();
+        let db_path_clone = self.db_path.clone();
+        if db_path_clone.is_some() {
+            tokio::task::spawn_blocking(move || {
+                if let Some(path) = db_path_clone {
+                    if let Ok(conn) = rusqlite::Connection::open(&path) {
+                        let _ = conn.execute(
+                            "CREATE TABLE IF NOT EXISTS failover_order_state (id INTEGER PRIMARY KEY CHECK (id = 1), order_json TEXT)",
+                            [],
+                        );
+                        if let Ok(json) = serde_json::to_string(&order_clone) {
+                            if let Err(e) = conn.execute(
+                                "INSERT OR REPLACE INTO failover_order_state (id, order_json) VALUES (1, ?1)",
+                                rusqlite::params![json],
+                            ) {
+                                tracing::error!("Failed to save global failover order: {}", e);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        drop(guard);
+        self.recalculate_candidates().await;
+        Ok(canonical_order)
+    }
+
     pub async fn recalculate_candidates(&self) {
         let guard = self.inner.read().await;
         let (subgroups, cu) =
@@ -943,6 +1068,143 @@ fn push_history(history: &mut VecDeque<HealthCheckResult>, result: HealthCheckRe
     history.push_back(result);
 }
 
+fn load_persisted_orders(
+    conn: &rusqlite::Connection,
+) -> (HashMap<String, Vec<String>>, Option<Vec<String>>) {
+    let mut group_orders = HashMap::new();
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS group_order (name TEXT PRIMARY KEY, order_json TEXT)",
+        [],
+    );
+    if let Ok(mut stmt) = conn.prepare("SELECT name, order_json FROM group_order") {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (name, json) in rows.flatten() {
+                if let Ok(order) = serde_json::from_str::<Vec<String>>(&json) {
+                    group_orders.insert(name, order);
+                }
+            }
+        }
+    }
+
+    let mut failover_order = None;
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS failover_order_state (id INTEGER PRIMARY KEY CHECK (id = 1), order_json TEXT)",
+        [],
+    );
+    if let Ok(mut stmt) = conn.prepare("SELECT order_json FROM failover_order_state WHERE id = 1") {
+        if let Ok(mut rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            if let Some(Ok(json)) = rows.next() {
+                if let Ok(order) = serde_json::from_str::<Vec<String>>(&json) {
+                    failover_order = Some(order);
+                }
+            }
+        }
+    }
+
+    (group_orders, failover_order)
+}
+
+fn apply_group_member_order(
+    group: &mut Group,
+    desired_order: &[String],
+    entry_names: &[String],
+    group_names: &[String],
+) -> Vec<String> {
+    let mut remaining: Vec<(String, GroupMember)> = group
+        .members
+        .iter()
+        .cloned()
+        .filter_map(|m| {
+            let member_name = match &m {
+                GroupMember::Backend(idx, _) => entry_names.get(*idx)?.clone(),
+                GroupMember::Group(g_idx, _) => group_names.get(*g_idx)?.clone(),
+            };
+            Some((member_name, m))
+        })
+        .collect();
+
+    let mut reordered = Vec::with_capacity(remaining.len());
+    let mut canonical = Vec::with_capacity(remaining.len());
+
+    for desired_name in desired_order {
+        if let Some(pos) = remaining.iter().position(|(n, _)| n == desired_name) {
+            let (n, m) = remaining.remove(pos);
+            canonical.push(n);
+            reordered.push(m);
+        }
+    }
+    for (n, m) in remaining {
+        canonical.push(n);
+        reordered.push(m);
+    }
+
+    group.members = reordered;
+    canonical
+}
+
+fn apply_failover_target_order(
+    failover_order: &mut Vec<Target>,
+    desired_order: &[String],
+    entry_names: &[String],
+    group_names: &[String],
+) -> Vec<String> {
+    let mut remaining: Vec<(String, Target)> = failover_order
+        .iter()
+        .copied()
+        .filter_map(|t| {
+            let target_name = match t {
+                Target::Backend(idx) => entry_names.get(idx)?.clone(),
+                Target::Group(g_idx) => group_names.get(g_idx)?.clone(),
+            };
+            Some((target_name, t))
+        })
+        .collect();
+
+    let mut reordered = Vec::with_capacity(remaining.len());
+    let mut canonical = Vec::with_capacity(remaining.len());
+
+    for desired_name in desired_order {
+        if let Some(pos) = remaining.iter().position(|(n, _)| n == desired_name) {
+            let (n, t) = remaining.remove(pos);
+            canonical.push(n);
+            reordered.push(t);
+        }
+    }
+    for (n, t) in remaining {
+        canonical.push(n);
+        reordered.push(t);
+    }
+
+    *failover_order = reordered;
+    canonical
+}
+
+fn apply_persisted_orders(
+    groups: &mut [Group],
+    failover_order: &mut Vec<Target>,
+    entries: &[BackendEntry],
+    group_orders: &HashMap<String, Vec<String>>,
+    persisted_failover_order: Option<&[String]>,
+) {
+    if group_orders.is_empty() && persisted_failover_order.is_none() {
+        return;
+    }
+    let entry_names: Vec<String> = entries.iter().map(|e| e.info.name.clone()).collect();
+    let group_names: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
+
+    for group in groups.iter_mut() {
+        if let Some(desired) = group_orders.get(&group.name) {
+            apply_group_member_order(group, desired, &entry_names, &group_names);
+        }
+    }
+
+    if let Some(desired_global) = persisted_failover_order {
+        apply_failover_target_order(failover_order, desired_global, &entry_names, &group_names);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
@@ -967,6 +1229,7 @@ mod tests {
             enabled: None,
             force_healthy: false,
             via: None,
+            health_check: None,
         }
     }
 
@@ -1306,6 +1569,7 @@ mod tests {
             enabled: None,
             force_healthy: false,
             via: None,
+            health_check: None,
         };
 
         let (added, removed, kept) = pool
@@ -1414,6 +1678,7 @@ mod tests {
             enabled: None,
             force_healthy: false,
             via: None,
+            health_check: None,
         };
         let info = BackendInfo::from_config(&cfg_s5, 0, None).unwrap();
         match &info.endpoint {
@@ -1439,6 +1704,7 @@ mod tests {
             enabled: None,
             force_healthy: false,
             via: None,
+            health_check: None,
         };
         let info = BackendInfo::from_config(&cfg_ss, 0, None).unwrap();
         match &info.endpoint {
@@ -1464,6 +1730,7 @@ mod tests {
             enabled: None,
             force_healthy: false,
             via: None,
+            health_check: None,
         };
         let info = BackendInfo::from_config(&cfg_legacy, 0, None).unwrap();
         match &info.endpoint {
@@ -1489,6 +1756,7 @@ mod tests {
             enabled: None,
             force_healthy: false,
             via: None,
+            health_check: None,
         };
         let info = BackendInfo::from_config(&cfg_tcp, 0, None).unwrap();
         match &info.endpoint {
@@ -1770,5 +2038,105 @@ mod tests {
         assert_eq!(mgr.list().len(), 1);
         drop(g2);
         assert_eq!(mgr.list().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_reorder_group_and_global_failover_order_with_persistence() {
+        let db_file = std::env::temp_dir().join(format!(
+            "raptorlb_reorder_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_file);
+        let db_path_str = db_file.to_string_lossy().to_string();
+
+        let configs = vec![
+            make_cfg("127.0.0.1:11001", "b1"),
+            make_cfg("127.0.0.1:11002", "b2"),
+            make_cfg("127.0.0.1:11003", "b3"),
+            make_cfg("127.0.0.1:11004", "standalone"),
+        ];
+        let groups = vec![GroupConfig {
+            name: "fo-group".to_string(),
+            enabled: true,
+            strategy: GroupStrategy::Failover,
+            members: vec![
+                crate::config::GroupMemberConfig::String("b1".to_string()),
+                crate::config::GroupMemberConfig::String("b2".to_string()),
+                crate::config::GroupMemberConfig::String("b3".to_string()),
+            ],
+            unhealthy_ratio: 1.0,
+            hooks: vec![],
+        }];
+
+        let (_tx, rx) = tokio::sync::watch::channel(0u64);
+        let pool = BackendPool::new(
+            &configs,
+            &groups,
+            None,
+            None,
+            rx.clone(),
+            &crate::config::FilterConfig::default(),
+            tokio::runtime::Handle::current(),
+            std::collections::HashSet::new(),
+            Some(db_path_str.clone()),
+            None,
+        )
+        .unwrap();
+
+        // Initial order: fo-group (b1, b2, b3), then standalone
+        let (h, _) = pool.get_candidates().await;
+        let names: Vec<String> = h.iter().map(|(_, _, info)| info.name.clone()).collect();
+        assert_eq!(names, vec!["b1", "b2", "b3", "standalone"]);
+
+        // Reorder group members (partial list: b3 first -> remaining b1, b2 preserved in order)
+        let new_group_order = pool
+            .reorder_group_members("fo-group", &["b3".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_group_order, vec!["b3", "b1", "b2"]);
+
+        // Unknown group returns None
+        assert!(
+            pool.reorder_group_members("does-not-exist", &["b1".to_string()])
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Reorder global default failover order: standalone before fo-group
+        let new_global_order = pool
+            .reorder_failover_order(&["standalone".to_string(), "fo-group".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(new_global_order, vec!["standalone", "fo-group"]);
+
+        let (h2, _) = pool.get_candidates().await;
+        let names2: Vec<String> = h2.iter().map(|(_, _, info)| info.name.clone()).collect();
+        assert_eq!(names2, vec!["standalone", "b3", "b1", "b2"]);
+
+        // Allow async SQLite persistence tasks to flush
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Reconstruct pool from same DB and verify both orders persisted
+        let pool2 = BackendPool::new(
+            &configs,
+            &groups,
+            None,
+            None,
+            rx,
+            &crate::config::FilterConfig::default(),
+            tokio::runtime::Handle::current(),
+            std::collections::HashSet::new(),
+            Some(db_path_str),
+            None,
+        )
+        .unwrap();
+
+        let (h3, _) = pool2.get_candidates().await;
+        let names3: Vec<String> = h3.iter().map(|(_, _, info)| info.name.clone()).collect();
+        assert_eq!(names3, vec!["standalone", "b3", "b1", "b2"]);
+
+        let _ = std::fs::remove_file(&db_file);
     }
 }

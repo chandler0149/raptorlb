@@ -898,6 +898,7 @@ mod tests {
             recover_threshold: 1,
             tcp: None,
             via: None,
+            health_check: None,
         };
         let pool = BackendPool::new(
             &[backend_cfg],

@@ -58,6 +58,7 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    web::init_process_start();
     let args = Args::parse();
 
     // Load config first to read CPU affinity settings and validate.

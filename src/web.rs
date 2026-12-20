@@ -152,6 +152,126 @@ fn parse_cpuset_count(s: &str) -> Option<usize> {
     if count > 0 { Some(count) } else { None }
 }
 
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Record the process start time at boot so `SystemStats::uptime_secs` is accurate.
+pub fn init_process_start() {
+    let _ = PROCESS_START.set(std::time::Instant::now());
+}
+
+/// Process & host runtime statistics.
+#[derive(Serialize, Clone, Debug)]
+pub struct SystemStats {
+    /// Process ID.
+    pub pid: u32,
+    /// Process uptime in seconds.
+    pub uptime_secs: u64,
+    /// Number of currently opened file descriptors for this process.
+    pub open_fds: usize,
+    /// Soft file descriptor limit (`RLIMIT_NOFILE`), or `None` if unlimited/unavailable.
+    pub max_fds: Option<u64>,
+    /// Number of OS threads in this process.
+    pub threads: usize,
+    /// System 1m / 5m / 15m load averages.
+    pub load_avg: [f64; 3],
+    /// Voluntary context switches (cumulative, from `getrusage`).
+    pub vol_ctx_switches: u64,
+    /// Involuntary context switches (cumulative, from `getrusage`).
+    pub invol_ctx_switches: u64,
+    /// Build version string (`<crate-version>-<git-hash>`).
+    pub version: String,
+}
+
+fn count_open_fds() -> usize {
+    #[cfg(target_os = "linux")]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(target_os = "macos")]
+    let fd_dir = "/dev/fd";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let fd_dir = "/proc/self/fd";
+
+    // Subtract 1 for the directory descriptor opened by `read_dir` itself.
+    match std::fs::read_dir(fd_dir) {
+        Ok(entries) => entries.count().saturating_sub(1),
+        Err(_) => 0,
+    }
+}
+
+fn get_max_fds() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+            if rlim.rlim_cur == libc::RLIM_INFINITY {
+                None
+            } else {
+                Some(rlim.rlim_cur as u64)
+            }
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn count_process_threads() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Threads:") {
+                    if let Ok(n) = rest.trim().parse::<usize>() {
+                        return n;
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+            return entries.count();
+        }
+    }
+    0
+}
+
+fn get_load_avg() -> [f64; 3] {
+    #[cfg(unix)]
+    {
+        let mut avg = [0.0f64; 3];
+        let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
+        if n == 3 {
+            return [
+                (avg[0] * 100.0).round() / 100.0,
+                (avg[1] * 100.0).round() / 100.0,
+                (avg[2] * 100.0).round() / 100.0,
+            ];
+        }
+    }
+    [0.0, 0.0, 0.0]
+}
+
+pub fn get_system_stats() -> SystemStats {
+    let start = PROCESS_START.get_or_init(std::time::Instant::now);
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+    }
+
+    SystemStats {
+        pid: std::process::id(),
+        uptime_secs: start.elapsed().as_secs(),
+        open_fds: count_open_fds(),
+        max_fds: get_max_fds(),
+        threads: count_process_threads(),
+        load_avg: get_load_avg(),
+        vol_ctx_switches: usage.ru_nvcsw.max(0) as u64,
+        invol_ctx_switches: usage.ru_nivcsw.max(0) as u64,
+        version: concat!(env!("CARGO_PKG_VERSION"), "-", env!("GIT_HASH")).to_string(),
+    }
+}
+
 #[derive(Serialize)]
 struct AdBlockStatusView {
     enabled: bool,
@@ -167,6 +287,7 @@ struct ApiResponse {
     tree: Vec<crate::backend::TreeItem>,
     memory: MemStats,
     cpu: CpuStats,
+    system: SystemStats,
     inbounds: Vec<crate::backend::InboundStatsView>,
     frpc: Vec<crate::backend::FrpcServerStatusView>,
     clients: Vec<crate::stats::ClientStatsView>,
@@ -194,6 +315,8 @@ pub fn create_router(pool: BackendPool) -> Router {
         .route("/api/backends/{name}/disable", post(api_disable_backend))
         .route("/api/groups/{name}/enable", post(api_enable_group))
         .route("/api/groups/{name}/disable", post(api_disable_group))
+        .route("/api/groups/{name}/reorder", post(api_reorder_group))
+        .route("/api/failover/reorder", post(api_reorder_failover))
         .route(
             "/api/filter/items",
             axum::routing::get(api_get_items)
@@ -208,25 +331,57 @@ pub fn create_router(pool: BackendPool) -> Router {
 }
 
 async fn static_handler(uri: Uri) -> impl IntoResponse {
-    let path = uri.path().trim_start_matches('/').to_string();
+    let raw_path = uri.path().trim_start_matches('/');
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
 
-    if path.is_empty() {
-        return axum::response::Redirect::temporary("/index.html").into_response();
-    }
+    let (resolved_path, content) = match Assets::get(path) {
+        Some(content) => (path, content),
+        None => match Assets::get("index.html") {
+            Some(index) => ("index.html", index),
+            None => return (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
+        },
+    };
 
-    match Assets::get(path.as_str()) {
-        Some(content) => {
-            let mime = from_path(path).first_or_octet_stream();
-            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
-        }
-        None => {
-            if let Some(index) = Assets::get("index.html") {
-                let mime = from_path("index.html").first_or_octet_stream();
-                ([(header::CONTENT_TYPE, mime.as_ref())], index.data).into_response()
-            } else {
-                (StatusCode::NOT_FOUND, "404 Not Found").into_response()
-            }
-        }
+    let content_type = if resolved_path == "manifest.json" {
+        "application/manifest+json".to_string()
+    } else {
+        from_path(resolved_path).first_or_octet_stream().to_string()
+    };
+
+    let cache_control = if resolved_path == "sw.js" || resolved_path == "index.html" {
+        "no-cache"
+    } else if resolved_path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+
+    if resolved_path == "sw.js" {
+        (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+                (
+                    header::HeaderName::from_static("service-worker-allowed"),
+                    "/".to_string(),
+                ),
+            ],
+            content.data,
+        )
+            .into_response()
+    } else {
+        (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+            ],
+            content.data,
+        )
+            .into_response()
     }
 }
 
@@ -344,6 +499,50 @@ async fn api_disable_group(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ReorderRequest {
+    order: Vec<String>,
+}
+
+/// POST /api/groups/:name/reorder
+async fn api_reorder_group(
+    State(pool): State<BackendPool>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(req): Json<ReorderRequest>,
+) -> impl IntoResponse {
+    match pool.reorder_group_members(&name, &req.order).await {
+        Ok(Some(order)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "group": name, "order": order })),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "status": "error", "error": "group not found", "group": name })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "status": "error", "error": e.to_string() })),
+        ),
+    }
+}
+
+/// POST /api/failover/reorder
+async fn api_reorder_failover(
+    State(pool): State<BackendPool>,
+    Json(req): Json<ReorderRequest>,
+) -> impl IntoResponse {
+    match pool.reorder_failover_order(&req.order).await {
+        Ok(order) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok", "order": order })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "status": "error", "error": e.to_string() })),
+        ),
+    }
+}
+
 /// Run the web status server.
 pub async fn run_web_server(listen_addr: String, pool: BackendPool) -> anyhow::Result<()> {
     let app = create_router(pool);
@@ -450,6 +649,40 @@ mod tests {
         handle.abort();
         let _ = tokio::fs::remove_file("/tmp/raptorlb_api.sock").await;
     }
+
+    #[test]
+    fn test_get_system_stats() {
+        init_process_start();
+        let stats = get_system_stats();
+        assert_eq!(stats.pid, std::process::id());
+        assert!(stats.open_fds > 0, "process should have at least stdio FDs open");
+        assert!(stats.threads > 0, "process should report at least 1 thread on Linux");
+        assert!(!stats.version.is_empty());
+        if let Some(max_fds) = stats.max_fds {
+            assert!(max_fds >= stats.open_fds as u64);
+        }
+    }
+
+    #[test]
+    fn test_embedded_pwa_assets_present() {
+        for asset in [
+            "index.html",
+            "manifest.json",
+            "sw.js",
+            "icon-180.png",
+            "icon-192.png",
+            "icon-512.png",
+        ] {
+            let file = Assets::get(asset).unwrap_or_else(|| panic!("missing PWA asset: {}", asset));
+            assert!(!file.data.is_empty(), "empty PWA asset: {}", asset);
+        }
+        // Verify manifest.json is valid JSON with required installability fields
+        let manifest_bytes = Assets::get("manifest.json").unwrap().data;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest["display"], "standalone");
+        assert_eq!(manifest["start_url"], "/");
+        assert!(manifest["icons"].as_array().unwrap().len() >= 2);
+    }
 }
 
 /// JSON API endpoint: GET /api/status
@@ -458,6 +691,7 @@ async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
     let tree = pool.status_tree().await;
     let memory = get_memory_usage();
     let cpu = get_cpu_usage();
+    let system = get_system_stats();
     let inbounds = pool.get_inbound_stats();
     let frpc = pool.get_frpc_status();
     let clients = pool.client_manager.get_views();
@@ -481,6 +715,7 @@ async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
         tree,
         memory,
         cpu,
+        system,
         inbounds,
         frpc,
         clients,

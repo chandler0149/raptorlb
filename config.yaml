@@ -208,6 +208,12 @@ backends:
     password: "exit-pass"
     via: "region-us"              # ◀ Dial through backend or group (e.g. "us-east-1" or "region-us")
     pool_size: 5
+    # Optional per-backend health check overrides (omitted fields inherit global `health_check`):
+    # health_check:
+    #   interval_secs: 30
+    #   timeout_secs: 8
+    #   check_target: "https://cp.cloudflare.com/generate_204"
+    #   use_pool: false
 
 
 # Backend groups
@@ -313,11 +319,12 @@ failover_order:
   - "global-fallback"
   - "local-socks5-uds"
 
-# Health check settings
+# Global health check settings (individual backends can override any field via `health_check:`)
 health_check:
   interval_secs: 10
   timeout_secs: 5
   check_target: "http://www.gstatic.com/generate_204"
+  use_pool: true
 
 # Hook Plugin Framework
 # Trigger actions when backends or groups fail/recover.
