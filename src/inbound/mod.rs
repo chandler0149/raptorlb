@@ -221,15 +221,15 @@ where
         .total_connections
         .fetch_add(1, Ordering::Relaxed);
 
-    let inbound_label = inbound_stats
+    let inbound_label: Arc<str> = inbound_stats
         .as_ref()
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| protocol_name.to_string());
+        .map(|s| Arc::clone(&s.name))
+        .unwrap_or_else(|| Arc::from(protocol_name));
     let conn_guard = pool.conn_manager.register(
-        client_id.to_string(),
+        client_id,
         inbound_label,
         protocol_name,
-        target.to_string(),
+        target.clone(),
         backend_name,
     );
 
@@ -308,7 +308,7 @@ where
 
     // Defer both close(2) calls to the fd-closer thread — off the worker runtime.
     crate::relay::defer_drop(inbound_stream);
-    crate::relay::defer_drop(backend_stream);
+    crate::relay::defer_drop_backend(backend_stream);
 
     Ok(())
 }

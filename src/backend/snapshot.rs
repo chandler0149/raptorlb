@@ -156,7 +156,7 @@ impl BackendPool {
         stats_list
             .iter()
             .map(|s| InboundStatsView {
-                name: s.name.clone(),
+                name: s.name.to_string(),
                 listen: s.listen.clone(),
                 inbound_type: s.inbound_type.clone(),
                 forwards: s.forwards.load().as_ref().clone(),
@@ -169,63 +169,82 @@ impl BackendPool {
     }
 
     /// Get status views for the web dashboard.
+    #[allow(dead_code)]
     pub async fn status_views(&self) -> Vec<BackendStatusView> {
         let guard = self.inner.read().await;
         collect_backend_views(&guard.entries, &guard.groups)
     }
 
+    /// Get both flat backend status views and the hierarchical routing tree
+    /// in a single `inner.read()` and single `collect_backend_views()` pass.
+    pub async fn status_views_and_tree(&self) -> (Vec<BackendStatusView>, Vec<TreeItem>) {
+        let guard = self.inner.read().await;
+        let views = collect_backend_views(&guard.entries, &guard.groups);
+        let tree = build_status_tree(&guard.failover_order, &guard.groups, &views);
+        (views, tree)
+    }
+
     /// Get hierarchical status tree of backends for the web dashboard.
+    #[allow(dead_code)]
     pub async fn status_tree(&self) -> Vec<TreeItem> {
         let guard = self.inner.read().await;
         let views = collect_backend_views(&guard.entries, &guard.groups);
-        let mut tree = Vec::with_capacity(guard.failover_order.len());
-
-        fn build_tree_node(
-            target: &Target,
-            groups: &[Group],
-            views: &[BackendStatusView],
-        ) -> Option<TreeItem> {
-            match target {
-                Target::Backend(idx) => views.get(*idx).map(|status| TreeItem::Backend {
-                    status: status.clone(),
-                }),
-                Target::Group(g_idx) => {
-                    let group = groups.get(*g_idx)?;
-                    let mut members = Vec::new();
-                    for member in &group.members {
-                        let member_target = match member {
-                            GroupMember::Backend(idx, _) => Target::Backend(*idx),
-                            GroupMember::Group(idx, _) => Target::Group(*idx),
-                        };
-                        if let Some(node) = build_tree_node(&member_target, groups, views) {
-                            members.push(node);
-                        }
-                    }
-                    let strategy_str = match group.strategy {
-                        crate::config::GroupStrategy::Failover => "failover",
-                        crate::config::GroupStrategy::UrlTest => "urltest",
-                        crate::config::GroupStrategy::LoadBalance => "loadbalance",
-                        crate::config::GroupStrategy::ConsistentHashing => "consistent_hashing",
-                        crate::config::GroupStrategy::WeightedRoundRobin => "weighted_round_robin",
-                    }
-                    .to_string();
-
-                    Some(TreeItem::Group {
-                        name: group.name.clone(),
-                        enabled: group.enabled,
-                        strategy: strategy_str,
-                        members,
-                    })
-                }
-            }
-        }
-
-        for target in &guard.failover_order {
-            if let Some(node) = build_tree_node(target, &guard.groups, &views) {
-                tree.push(node);
-            }
-        }
-
-        tree
+        build_status_tree(&guard.failover_order, &guard.groups, &views)
     }
+}
+
+fn build_status_tree(
+    failover_order: &[Target],
+    groups: &[Group],
+    views: &[BackendStatusView],
+) -> Vec<TreeItem> {
+    let mut tree = Vec::with_capacity(failover_order.len());
+
+    fn build_tree_node(
+        target: &Target,
+        groups: &[Group],
+        views: &[BackendStatusView],
+    ) -> Option<TreeItem> {
+        match target {
+            Target::Backend(idx) => views.get(*idx).map(|status| TreeItem::Backend {
+                status: status.clone(),
+            }),
+            Target::Group(g_idx) => {
+                let group = groups.get(*g_idx)?;
+                let mut members = Vec::new();
+                for member in &group.members {
+                    let member_target = match member {
+                        GroupMember::Backend(idx, _) => Target::Backend(*idx),
+                        GroupMember::Group(idx, _) => Target::Group(*idx),
+                    };
+                    if let Some(node) = build_tree_node(&member_target, groups, views) {
+                        members.push(node);
+                    }
+                }
+                let strategy_str = match group.strategy {
+                    crate::config::GroupStrategy::Failover => "failover",
+                    crate::config::GroupStrategy::UrlTest => "urltest",
+                    crate::config::GroupStrategy::LoadBalance => "loadbalance",
+                    crate::config::GroupStrategy::ConsistentHashing => "consistent_hashing",
+                    crate::config::GroupStrategy::WeightedRoundRobin => "weighted_round_robin",
+                }
+                .to_string();
+
+                Some(TreeItem::Group {
+                    name: group.name.clone(),
+                    enabled: group.enabled,
+                    strategy: strategy_str,
+                    members,
+                })
+            }
+        }
+    }
+
+    for target in failover_order {
+        if let Some(node) = build_tree_node(target, groups, views) {
+            tree.push(node);
+        }
+    }
+
+    tree
 }

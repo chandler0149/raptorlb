@@ -687,8 +687,7 @@ mod tests {
 
 /// JSON API endpoint: GET /api/status
 async fn api_status(State(pool): State<BackendPool>) -> Json<ApiResponse> {
-    let backends = pool.status_views().await;
-    let tree = pool.status_tree().await;
+    let (backends, tree) = pool.status_views_and_tree().await;
     let memory = get_memory_usage();
     let cpu = get_cpu_usage();
     let system = get_system_stats();

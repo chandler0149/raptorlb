@@ -42,7 +42,7 @@ pub struct InboundForwardView {
 
 #[repr(align(64))]
 pub struct InboundStats {
-    pub name: String,
+    pub name: std::sync::Arc<str>,
     pub listen: String,
     pub inbound_type: String,
     pub forwards: arc_swap::ArcSwap<Vec<InboundForwardView>>,

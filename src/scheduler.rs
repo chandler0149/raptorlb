@@ -226,21 +226,21 @@ pub fn collect_group_candidates_recursive(
     match group.strategy {
         GroupStrategy::Failover => (healthy_subgroups, unhealthy),
         GroupStrategy::UrlTest => {
-            let mut flat: Vec<(usize, u32)> = healthy_subgroups
+            // Snapshot each backend's urltest score once before sorting to avoid
+            // O(N log N) mutex acquisitions inside the comparator.
+            let mut scored: Vec<(usize, u32, f64)> = healthy_subgroups
                 .into_iter()
                 .flat_map(|sg| sg.members)
+                .map(|(idx, weight)| {
+                    let score = entries
+                        .get(idx)
+                        .map(|e| e.status.lock().urltest_score_ms())
+                        .unwrap_or(f64::INFINITY);
+                    (idx, weight, score)
+                })
                 .collect();
-            flat.sort_by(|&(a, _), &(b, _)| {
-                let score_a = entries
-                    .get(a)
-                    .map(|e| e.status.lock().urltest_score_ms())
-                    .unwrap_or(f64::INFINITY);
-                let score_b = entries
-                    .get(b)
-                    .map(|e| e.status.lock().urltest_score_ms())
-                    .unwrap_or(f64::INFINITY);
-                score_a.total_cmp(&score_b)
-            });
+            scored.sort_by(|a, b| a.2.total_cmp(&b.2));
+            let flat = scored.into_iter().map(|(idx, w, _)| (idx, w)).collect();
             (
                 vec![RawSubGroup {
                     strategy: GroupStrategy::Failover,

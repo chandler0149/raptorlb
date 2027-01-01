@@ -87,20 +87,32 @@ where
     };
 
     // 1. Greeting: [VER, NMETHODS, METHODS...]
-    let mut greet_hdr = [0u8; 2];
-    client_stream.read_exact(&mut greet_hdr).await?;
-    if greet_hdr[0] != SOCKS5_VERSION {
-        anyhow::bail!("unsupported SOCKS version: {:#x}", greet_hdr[0]);
+    // Every valid greeting with >=1 method is at least 3 bytes; read up to 3 bytes
+    // in a single syscall for the common single-method case without over-reading.
+    let mut greet_buf = [0u8; 2 + 255];
+    let mut greet_filled = 0usize;
+    while greet_filled < 2 {
+        let n = client_stream.read(&mut greet_buf[greet_filled..3]).await?;
+        if n == 0 {
+            anyhow::bail!("early eof reading SOCKS5 greeting");
+        }
+        greet_filled += n;
     }
-    let nmethods = greet_hdr[1] as usize;
-    let mut methods = [0u8; 255];
-    if nmethods > 0 {
-        client_stream.read_exact(&mut methods[..nmethods]).await?;
+    if greet_buf[0] != SOCKS5_VERSION {
+        anyhow::bail!("unsupported SOCKS version: {:#x}", greet_buf[0]);
     }
+    let nmethods = greet_buf[1] as usize;
+    let greet_total = 2 + nmethods;
+    if greet_filled < greet_total {
+        client_stream
+            .read_exact(&mut greet_buf[greet_filled..greet_total])
+            .await?;
+    }
+    let methods = &greet_buf[2..greet_total];
 
     match &auth {
         PrebuiltSocks5Auth::NoAuth => {
-            if !methods[..nmethods].contains(&AUTH_NONE) {
+            if !methods.contains(&AUTH_NONE) {
                 let _ = client_stream
                     .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
                     .await;
@@ -111,7 +123,7 @@ where
                 .await?;
         }
         PrebuiltSocks5Auth::UserPass { username, password } => {
-            if !methods[..nmethods].contains(&AUTH_USER_PASS) {
+            if !methods.contains(&AUTH_USER_PASS) {
                 let _ = client_stream
                     .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
                     .await;
@@ -128,13 +140,10 @@ where
                 anyhow::bail!("invalid SOCKS5 auth version: {:#x}", sub_hdr[0]);
             }
             let ulen = sub_hdr[1] as usize;
-            let mut ubuf = [0u8; 255];
-            if ulen > 0 {
-                client_stream.read_exact(&mut ubuf[..ulen]).await?;
-            }
-            let mut plen_buf = [0u8; 1];
-            client_stream.read_exact(&mut plen_buf).await?;
-            let plen = plen_buf[0] as usize;
+            // Read UNAME + PLEN (ulen + 1 bytes) in a single syscall.
+            let mut ubuf = [0u8; 256];
+            client_stream.read_exact(&mut ubuf[..ulen + 1]).await?;
+            let plen = ubuf[ulen] as usize;
             let mut pbuf = [0u8; 255];
             if plen > 0 {
                 client_stream.read_exact(&mut pbuf[..plen]).await?;
@@ -149,46 +158,46 @@ where
     }
 
     // 2. Request header: [VER=0x05, CMD, RSV, ATYP, DST.ADDR..., DST.PORT]
-    let mut req_hdr = [0u8; 4];
-    client_stream.read_exact(&mut req_hdr).await?;
-    if req_hdr[0] != SOCKS5_VERSION {
-        anyhow::bail!("invalid SOCKS5 request version: {:#x}", req_hdr[0]);
+    // Minimum valid request is 7 bytes (domain len=0 + port=2); reading 7 bytes first
+    // coalesces header + address prefix into 1 syscall without ever over-reading.
+    let mut req_buf = [0u8; 262];
+    client_stream.read_exact(&mut req_buf[..7]).await?;
+    if req_buf[0] != SOCKS5_VERSION {
+        anyhow::bail!("invalid SOCKS5 request version: {:#x}", req_buf[0]);
     }
-    let cmd = req_hdr[1];
-    let atyp = req_hdr[3];
+    let cmd = req_buf[1];
+    let atyp = req_buf[3];
 
     let target = match atyp {
         ATYP_IPV4 => {
-            let mut buf = [0u8; 6];
-            client_stream.read_exact(&mut buf).await?;
-            let ip = std::net::Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = u16::from_be_bytes([buf[4], buf[5]]);
+            client_stream.read_exact(&mut req_buf[7..10]).await?;
+            let ip = std::net::Ipv4Addr::new(req_buf[4], req_buf[5], req_buf[6], req_buf[7]);
+            let port = u16::from_be_bytes([req_buf[8], req_buf[9]]);
             TargetAddr::Ip(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
                 ip, port,
             )))
         }
         ATYP_IPV6 => {
-            let mut buf = [0u8; 18];
-            client_stream.read_exact(&mut buf).await?;
+            client_stream.read_exact(&mut req_buf[7..22]).await?;
             let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[..16]);
+            octets.copy_from_slice(&req_buf[4..20]);
             let ip = std::net::Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([buf[16], buf[17]]);
+            let port = u16::from_be_bytes([req_buf[20], req_buf[21]]);
             TargetAddr::Ip(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
                 ip, port, 0, 0,
             )))
         }
         ATYP_DOMAIN => {
-            let mut len_buf = [0u8; 1];
-            client_stream.read_exact(&mut len_buf).await?;
-            let dlen = len_buf[0] as usize;
-            let mut dbuf = [0u8; 257];
-            client_stream.read_exact(&mut dbuf[..dlen + 2]).await?;
-            let host = match std::str::from_utf8(&dbuf[..dlen]) {
+            let dlen = req_buf[4] as usize;
+            let total = 4 + 1 + dlen + 2;
+            if total > 7 {
+                client_stream.read_exact(&mut req_buf[7..total]).await?;
+            }
+            let host = match std::str::from_utf8(&req_buf[5..5 + dlen]) {
                 Ok(s) => s.to_owned(),
-                Err(_) => String::from_utf8_lossy(&dbuf[..dlen]).into_owned(),
+                Err(_) => String::from_utf8_lossy(&req_buf[5..5 + dlen]).into_owned(),
             };
-            let port = u16::from_be_bytes([dbuf[dlen], dbuf[dlen + 1]]);
+            let port = u16::from_be_bytes([req_buf[5 + dlen], req_buf[6 + dlen]]);
             TargetAddr::Domain(host, port)
         }
         other => {

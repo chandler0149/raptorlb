@@ -77,6 +77,7 @@ pub async fn anytls_connect_fresh(
                         info.bind_interface.as_deref(),
                         std::time::Duration::from_secs(10),
                         info.tcp_congestion.as_deref(),
+                        true,
                     )
                     .await?
                 } else {
@@ -85,6 +86,7 @@ pub async fn anytls_connect_fresh(
                         info.bind_interface.as_deref(),
                         std::time::Duration::from_secs(10),
                         info.tcp_congestion.as_deref(),
+                        true,
                     )
                     .await?
                 }

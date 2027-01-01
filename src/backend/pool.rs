@@ -33,6 +33,7 @@ pub(super) struct BackendPoolInner {
 pub struct BackendEntry {
     pub info: Arc<BackendInfo>,
     pub status: Arc<parking_lot::Mutex<BackendStatus>>,
+    pub circuit: Arc<AtomicCircuitState>,
     pub traffic: Arc<TrafficCounters>,
     /// Pre-authenticated connection pool.
     /// `flume::Receiver` is Clone + Send + Sync, so no Mutex is needed.
@@ -61,6 +62,7 @@ pub struct BackendHotPath {
     pub refill_notify: Arc<tokio::sync::Notify>,
     pub traffic: Arc<TrafficCounters>,
     pub status: Arc<parking_lot::Mutex<BackendStatus>>,
+    pub circuit: Arc<AtomicCircuitState>,
     pub info_name: Arc<str>,
     pub force_healthy: bool,
     pub unhealthy_threshold: u32,
@@ -189,6 +191,7 @@ impl BackendPool {
             let entry = BackendEntry {
                 info: Arc::clone(&info_arc),
                 status: Arc::new(parking_lot::Mutex::new(status)),
+                circuit: Arc::new(AtomicCircuitState::default()),
                 traffic: traffic.clone(),
                 pool_rx: rx.clone(),
                 refill_notify: refill_notify.clone(),
@@ -232,6 +235,7 @@ impl BackendPool {
                 refill_notify: e.refill_notify.clone(),
                 traffic: Arc::clone(&e.traffic),
                 status: Arc::clone(&e.status),
+                circuit: Arc::clone(&e.circuit),
                 info_name: Arc::from(e.info.name.as_str()),
                 force_healthy: e.info.force_healthy,
                 unhealthy_threshold: e.info.unhealthy_threshold,
@@ -314,7 +318,7 @@ impl BackendPool {
             return Arc::clone(existing);
         }
         let stats = Arc::new(InboundStats {
-            name,
+            name: Arc::from(name),
             listen,
             inbound_type,
             forwards: arc_swap::ArcSwap::from_pointee(Vec::new()),
@@ -383,8 +387,6 @@ impl BackendPool {
             }
         }
 
-        let mut guard = self.inner.write().await;
-
         let mut updated_route_map = (**self.route_map.load()).clone();
         for cfg in new_configs {
             if let Some(ref via_name) = cfg.via {
@@ -393,8 +395,9 @@ impl BackendPool {
             }
         }
 
-        // Parse and validate ALL BackendInfo objects before mutating `guard.entries`
-        // so a parsing error on backend `k` never leaves the live pool partially mutated.
+        // Parse and validate ALL BackendInfo objects (including TLS connector setup
+        // and Shadowsocks key derivation) BEFORE acquiring `self.inner.write()` so
+        // control-plane readers aren't stalled during heavy config parsing.
         let mut parsed_new_infos = Vec::with_capacity(new_configs.len());
         for (i, cfg) in new_configs.iter().enumerate() {
             let mut new_info = BackendInfo::from_config(cfg, i, global_bind_interface)?;
@@ -403,6 +406,8 @@ impl BackendPool {
             }
             parsed_new_infos.push(Arc::new(new_info));
         }
+
+        let mut guard = self.inner.write().await;
 
         let mut new_entries: Vec<BackendEntry> = Vec::with_capacity(parsed_new_infos.len());
         let mut pending_refills = Vec::new();
@@ -482,6 +487,7 @@ impl BackendPool {
                 let entry = BackendEntry {
                     info: Arc::clone(&new_info_arc),
                     status: Arc::new(parking_lot::Mutex::new(status)),
+                    circuit: Arc::new(AtomicCircuitState::default()),
                     traffic: traffic.clone(),
                     pool_rx: rx.clone(),
                     refill_notify: refill_notify.clone(),
@@ -540,6 +546,7 @@ impl BackendPool {
                 refill_notify: e.refill_notify.clone(),
                 traffic: Arc::clone(&e.traffic),
                 status: Arc::clone(&e.status),
+                circuit: Arc::clone(&e.circuit),
                 info_name: Arc::from(e.info.name.as_str()),
                 force_healthy: e.info.force_healthy,
                 unhealthy_threshold: e.info.unhealthy_threshold,
@@ -667,34 +674,57 @@ impl BackendPool {
     }
 
     /// Returns `true` if the passive circuit breaker for `index` is currently open.
+    ///
+    /// Completely lock-free on the datapath hot path (single atomic load when closed).
     #[inline]
     pub fn is_circuit_open(&self, index: usize) -> bool {
         let hot_paths = self.hot_paths.load();
         hot_paths
             .get(index)
-            .is_some_and(|hp| !hp.force_healthy && hp.status.lock().is_circuit_open())
+            .is_some_and(|hp| !hp.force_healthy && hp.circuit.is_open())
     }
 
     /// Record a real-traffic connection success for passive circuit-breaker tracking.
+    ///
+    /// Completely lock-free on the happy path; only acquires `hp.status` when closing
+    /// a previously-open circuit breaker.
     #[inline]
     pub fn record_connect_success(&self, index: usize) {
         let hot_paths = self.hot_paths.load();
         if let Some(hp) = hot_paths.get(index) {
-            hp.status.lock().record_passive_success();
+            hp.circuit
+                .passive_successes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if hp
+                .circuit
+                .circuit_open_until_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            {
+                hp.circuit.close();
+                let mut status = hp.status.lock();
+                status.circuit_open_until = None;
+                status.circuit_trip_count = 0;
+            }
         }
     }
 
     /// Record a real-traffic connection failure for passive circuit-breaker tracking.
-    /// Trips the circuit breaker open (with exponential backoff) on high failure rate,
-    /// and delegates to `mark_unhealthy` for threshold/history/hook tracking.
+    /// Trips the circuit breaker open (with exponential backoff) on high failure rate
+    /// and updates unhealthy threshold/history/hooks in a single lock acquisition.
     pub fn record_connect_failure(&self, index: usize, error: &str) {
         let hot_paths = self.hot_paths.load();
         if let Some(hp) = hot_paths.get(index) {
             if hp.force_healthy {
                 return;
             }
-            let tripped = hp.status.lock().record_passive_failure();
-            if let Some(backoff) = tripped {
+            let recent_successes = hp
+                .circuit
+                .passive_successes
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
+            let mut status = hp.status.lock();
+            if let Some(backoff) = status.record_passive_failure_with_successes(recent_successes) {
+                hp.circuit.set_open_for(backoff);
                 tracing::warn!(
                     backend = %hp.info_name,
                     backoff_secs = backoff.as_secs(),
@@ -702,8 +732,8 @@ impl BackendPool {
                     "passive circuit breaker tripped open"
                 );
             }
+            apply_unhealthy_locked(&mut status, hp, error);
         }
-        self.mark_unhealthy(index, error);
     }
 
     /// Mark a backend as healthy only if `index` still refers to `expected_name` (prevents stale reload indices).
@@ -770,6 +800,7 @@ impl BackendPool {
                 status.healthy = true;
                 status.circuit_open_until = None;
                 status.circuit_trip_count = 0;
+                hp.circuit.close();
             }
             status.consecutive_failures = 0;
 
@@ -802,38 +833,7 @@ impl BackendPool {
                 return;
             }
             let mut status = hp.status.lock();
-            let was_healthy = status.healthy;
-            // status.healthy will be set to false only if unhealthy_threshold is reached
-            status.last_check = Some(Instant::now());
-            status.consecutive_failures += 1;
-            status.total_checks += 1;
-            if status.consecutive_failures >= hp.unhealthy_threshold {
-                if was_healthy {
-                    if let Some(tx) = &hp.hook_tx {
-                        let ts = chrono::Utc::now().timestamp();
-                        let _ = tx.send(crate::hook::HookEvent::BackendFailed(hp.info_name.to_string(), hp.hooks.as_ref().clone(), ts));
-                    }
-                }
-                status.healthy = false;
-            }
-            status.consecutive_successes = 0;
-
-            let result = HealthCheckResult {
-                timestamp: Utc::now(),
-                success: false,
-                latency_ms: None,
-                handshake_latency_ms: None,
-                error: Some(error.to_string()),
-            };
-            push_history(&mut status.history, result);
-
-            if was_healthy && !status.healthy {
-                tracing::warn!(
-                    backend = %hp.info_name,
-                    error = %error,
-                    "backend became unhealthy"
-                );
-            }
+            apply_unhealthy_locked(&mut status, hp, error);
         }
     }
 
@@ -1058,6 +1058,45 @@ impl BackendPool {
             });
         }
         self.route_caches.store(Arc::new(new_route_caches));
+    }
+}
+
+fn apply_unhealthy_locked(status: &mut BackendStatus, hp: &BackendHotPath, error: &str) {
+    let was_healthy = status.healthy;
+    // status.healthy will be set to false only if unhealthy_threshold is reached
+    status.last_check = Some(Instant::now());
+    status.consecutive_failures += 1;
+    status.total_checks += 1;
+    if status.consecutive_failures >= hp.unhealthy_threshold {
+        if was_healthy {
+            if let Some(tx) = &hp.hook_tx {
+                let ts = chrono::Utc::now().timestamp();
+                let _ = tx.send(crate::hook::HookEvent::BackendFailed(
+                    hp.info_name.to_string(),
+                    hp.hooks.as_ref().clone(),
+                    ts,
+                ));
+            }
+        }
+        status.healthy = false;
+    }
+    status.consecutive_successes = 0;
+
+    let result = HealthCheckResult {
+        timestamp: Utc::now(),
+        success: false,
+        latency_ms: None,
+        handshake_latency_ms: None,
+        error: Some(error.to_string()),
+    };
+    push_history(&mut status.history, result);
+
+    if was_healthy && !status.healthy {
+        tracing::warn!(
+            backend = %hp.info_name,
+            error = %error,
+            "backend became unhealthy"
+        );
     }
 }
 
@@ -2009,17 +2048,17 @@ mod tests {
     fn test_active_connection_manager_and_kill_switch() {
         let mgr = crate::stats::ActiveConnectionManager::new();
         let g1 = mgr.register(
-            "10.0.0.1".to_string(),
-            "SOCKS5 (:1081)".to_string(),
+            crate::stats::ClientId::Ip("10.0.0.1".parse().unwrap()),
+            Arc::from("SOCKS5 (:1081)"),
             "SOCKS5",
-            "example.com:443".to_string(),
+            crate::outbound::TargetAddr::Domain("example.com".to_string(), 443),
             Arc::from("us-east-1"),
         );
         let g2 = mgr.register(
-            "10.0.0.2".to_string(),
-            "HTTP (:8081)".to_string(),
+            crate::stats::ClientId::Ip("10.0.0.2".parse().unwrap()),
+            Arc::from("HTTP (:8081)"),
             "HTTP",
-            "google.com:443".to_string(),
+            crate::outbound::TargetAddr::Domain("google.com".to_string(), 443),
             Arc::from("eu-west-1"),
         );
 

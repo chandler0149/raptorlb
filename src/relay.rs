@@ -54,6 +54,46 @@ fn get_buffer_pool() -> &'static ArrayQueue<Box<[u8]>> {
     BUFFER_POOL.get_or_init(|| ArrayQueue::new(1024))
 }
 
+/// RAII 64 KB buffer borrowed from the global lock-free `BUFFER_POOL`
+/// and automatically returned on drop.
+pub struct PooledBuf {
+    buf: Option<Box<[u8]>>,
+}
+
+impl PooledBuf {
+    #[inline]
+    pub fn acquire() -> Self {
+        let buf = get_buffer_pool()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; BUFFER_SIZE].into_boxed_slice());
+        Self { buf: Some(buf) }
+    }
+}
+
+impl std::ops::Deref for PooledBuf {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.buf.as_deref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for PooledBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.buf.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for PooledBuf {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let _ = get_buffer_pool().push(buf);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 static PIPE_POOL: OnceLock<ArrayQueue<(OwnedFd, OwnedFd)>> = OnceLock::new();
 
@@ -169,18 +209,27 @@ impl AsRawStreamRef for tokio::net::UnixStream {
 pub static ZERO_COPY_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
+/// Concrete deferred-drop payload so closing backend streams, inbound streams,
+/// and pipe pairs avoids a `Box<dyn Send>` heap allocation per teardown.
+#[allow(dead_code)]
+pub enum DeferredDrop {
+    Backend(crate::outbound::BackendStream),
+    Inbound(crate::inbound::InboundStream),
+    #[cfg(target_os = "linux")]
+    PipePair((OwnedFd, OwnedFd)),
+    Boxed(Box<dyn Send + 'static>),
+}
+
 /// Global sender used to defer stream drops off the tokio worker threads.
-/// The item type is type-erased so any stream (`BackendStream`, inbound `TcpStream`, etc.)
-/// can be sent to the same closer thread.
 /// Populated by [`init_deferred_dropper`] before the worker runtime starts.
-static STREAM_DROP_TX: OnceLock<flume::Sender<Box<dyn Send + 'static>>> = OnceLock::new();
+static STREAM_DROP_TX: OnceLock<flume::Sender<DeferredDrop>> = OnceLock::new();
 
 /// Spawn a dedicated std thread that receives and drops stream values,
 /// keeping `close(2)` / TCP teardown completely off the worker runtime.
 ///
 /// `closer_core` — if `Some`, the thread is pinned to that logical CPU core.
 pub fn init_deferred_dropper(closer_core: Option<usize>) {
-    let (tx, rx) = flume::unbounded::<Box<dyn Send + 'static>>();
+    let (tx, rx) = flume::unbounded::<DeferredDrop>();
     // Ignore the error if already initialised (idempotent on hot-reload).
     let _ = STREAM_DROP_TX.set(tx);
 
@@ -202,16 +251,32 @@ pub fn init_deferred_dropper(closer_core: Option<usize>) {
         .expect("failed to spawn fd-closer thread");
 }
 
+#[inline]
+fn send_deferred_drop(item: DeferredDrop) {
+    if let Some(tx) = STREAM_DROP_TX.get() {
+        let _ = tx.try_send(item);
+    }
+}
+
+/// Defer dropping a `BackendStream` off the worker runtime with zero heap allocation.
+#[inline]
+pub fn defer_drop_backend(stream: crate::outbound::BackendStream) {
+    send_deferred_drop(DeferredDrop::Backend(stream));
+}
+
+/// Defer dropping a Linux pipe pair off the worker runtime with zero heap allocation.
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn defer_drop_pipe_pair(pair: (OwnedFd, OwnedFd)) {
+    send_deferred_drop(DeferredDrop::PipePair(pair));
+}
+
 /// Send `stream` to the fd-closer thread so that `close(2)` / TCP teardown
 /// happens off the tokio worker runtime. Falls back to an immediate drop if
 /// the closer has not been initialised or the send fails.
 #[inline]
 pub fn defer_drop(stream: impl Send + 'static) {
-    if let Some(tx) = STREAM_DROP_TX.get() {
-        let _ = tx.try_send(Box::new(stream));
-        // On failure the Box is dropped here — correct, just not deferred.
-    }
-    // If not initialised: drop immediately (correct, just not deferred).
+    send_deferred_drop(DeferredDrop::Boxed(Box::new(stream)));
 }
 
 /// Relay data bidirectionally between two streams until one side closes.
@@ -304,7 +369,10 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
-    loop {
+    // Cap consecutive chunks per poll (16 * 64 KB = 1 MB) so a fast stream cannot
+    // starve the reverse direction or sibling tasks on the single-threaded LocalSet.
+    const MAX_ITERS_PER_POLL: usize = 16;
+    for _ in 0..MAX_ITERS_PER_POLL {
         // Read into buffer if empty
         if state.pos == state.cap && !state.read_done {
             let mut buf = tokio::io::ReadBuf::new(state.buf.as_deref_mut().unwrap());
@@ -358,6 +426,9 @@ where
             }
         }
     }
+
+    cx.waker().wake_by_ref();
+    std::task::Poll::Pending
 }
 
 struct LargeBidirectionalCopy<'a, A: ?Sized, B: ?Sized> {
@@ -493,12 +564,12 @@ impl Drop for PreallocatedPipes {
         // Unused preallocated pipes are guaranteed empty — recycle back into PIPE_POOL.
         if let Some(pair) = self.pair1.take() {
             if let Err(unpushed) = get_pipe_pool().push(pair) {
-                defer_drop(unpushed);
+                defer_drop_pipe_pair(unpushed);
             }
         }
         if let Some(pair) = self.pair2.take() {
             if let Err(unpushed) = get_pipe_pool().push(pair) {
-                defer_drop(unpushed);
+                defer_drop_pipe_pair(unpushed);
             }
         }
     }
@@ -544,11 +615,12 @@ fn create_pipe() -> std::io::Result<(RawFd, RawFd)> {
         return Err(std::io::Error::last_os_error());
     }
 
-    // Attempt to increase the pipe capacity to 1MB (1048576 bytes) for higher throughput.
+    // Set pipe capacity to 256 KB (262144 bytes): high throughput without exhausting
+    // Linux's `pipe-user-pages-soft` limit under high connection concurrency.
     // F_SETPIPE_SZ is 1031 in Linux. Ignore errors if we hit hard limits.
     #[cfg(target_os = "linux")]
     unsafe {
-        libc::fcntl(fds[1], libc::F_SETPIPE_SZ, 1048576);
+        libc::fcntl(fds[1], libc::F_SETPIPE_SZ, 262144);
     }
 
     Ok((fds[0], fds[1]))
@@ -567,11 +639,11 @@ impl Drop for RecyclablePipe {
             if self.clean_empty {
                 // Pipe is guaranteed empty — return to global lock-free pool.
                 if let Err(unpushed) = get_pipe_pool().push(pair) {
-                    defer_drop(unpushed);
+                    defer_drop_pipe_pair(unpushed);
                 }
             } else {
                 // Mid-stream error/cancellation may have left unread bytes in the pipe; close it.
-                defer_drop(pair);
+                defer_drop_pipe_pair(pair);
             }
         }
     }
@@ -614,7 +686,7 @@ async fn splice_one_way<'a>(
                         std::ptr::null_mut(),
                         pipe_wr_fd,
                         std::ptr::null_mut(),
-                        1048576, // 1M chunk size
+                        262144, // 256 KB chunk size matching pipe capacity
                         libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE,
                     )
                 };

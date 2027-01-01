@@ -5,10 +5,51 @@
 //! counters updated atomically by the relay tasks.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic milliseconds since process start (+1 so `0` is reserved as unset/closed).
+#[inline]
+pub fn mono_now_ms() -> u64 {
+    let epoch = MONO_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64 + 1
+}
+
+/// Cache-line-aligned lock-free circuit-breaker fast-path state shared between
+/// datapath workers (`route_and_connect`) and control-plane health checks.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct AtomicCircuitState {
+    /// Monotonic ms timestamp (from `mono_now_ms`) until which the circuit is open, or `0` if closed.
+    pub circuit_open_until_ms: AtomicU64,
+    /// Lock-free count of passive connect successes accumulated since the last failure/window drain.
+    pub passive_successes: AtomicU32,
+}
+
+impl AtomicCircuitState {
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        let until = self.circuit_open_until_ms.load(Ordering::Relaxed);
+        until != 0 && mono_now_ms() < until
+    }
+
+    #[inline]
+    pub fn close(&self) {
+        self.circuit_open_until_ms.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_open_for(&self, backoff: Duration) {
+        let until = mono_now_ms().saturating_add(backoff.as_millis() as u64);
+        self.circuit_open_until_ms.store(until, Ordering::Release);
+    }
+}
 
 /// Maximum number of health check history entries per backend.
 pub const MAX_HISTORY: usize = 10;
@@ -116,11 +157,16 @@ impl BackendStatus {
         }
     }
 
-    /// Record a real-traffic connection failure. Returns `Some(backoff)` if the passive
-    /// circuit breaker just tripped open.
-    pub fn record_passive_failure(&mut self) -> Option<Duration> {
+    /// Record a real-traffic connection failure, incorporating any lock-free
+    /// `recent_successes` accumulated since the last drain. Returns `Some(backoff)`
+    /// if the passive circuit breaker just tripped open.
+    pub fn record_passive_failure_with_successes(
+        &mut self,
+        recent_successes: u32,
+    ) -> Option<Duration> {
         let now = Instant::now();
         self.rotate_passive_window(now);
+        self.passive_successes = self.passive_successes.saturating_add(recent_successes);
         self.passive_failures = self.passive_failures.saturating_add(1);
 
         let total = self.passive_successes.saturating_add(self.passive_failures);

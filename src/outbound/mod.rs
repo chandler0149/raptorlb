@@ -332,16 +332,39 @@ fn bind_socket_to_device(
     ))
 }
 
+/// Best-effort enable Linux TCP Fast Open (`TCP_FASTOPEN_CONNECT = 30`) on a client socket.
+/// Only call when the client is guaranteed to write immediately after `connect()` (e.g. SOCKS5, TLS, AnyTLS).
+#[cfg(target_os = "linux")]
+#[inline]
+fn set_tcp_fastopen_connect(fd: std::os::unix::io::RawFd) {
+    const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
+    let enable: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_FASTOPEN_CONNECT,
+            &enable as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 /// Fast-path TCP connect directly to a pre-resolved `SocketAddr` (skips DNS `lookup_host` and `format!`).
 pub async fn tcp_connect_socket_addr(
     socket_addr: SocketAddr,
     bind_interface: Option<&str>,
     timeout: std::time::Duration,
     congestion: Option<&str>,
+    tcp_fastopen: bool,
 ) -> io::Result<TcpStream> {
     use std::os::unix::io::AsRawFd;
 
-    if bind_interface.is_none() && congestion.is_none() {
+    let need_socket_opts = bind_interface.is_some()
+        || congestion.is_some()
+        || (cfg!(target_os = "linux") && tcp_fastopen);
+
+    if !need_socket_opts {
         return match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(socket_addr))
             .await
         {
@@ -369,6 +392,11 @@ pub async fn tcp_connect_socket_addr(
         set_tcp_congestion(fd, algo);
     }
 
+    #[cfg(target_os = "linux")]
+    if tcp_fastopen {
+        set_tcp_fastopen_connect(fd);
+    }
+
     match tokio::time::timeout(timeout, socket.connect(socket_addr)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => Err(e),
@@ -385,6 +413,7 @@ pub async fn tcp_connect_raw<A: tokio::net::ToSocketAddrs>(
     bind_interface: Option<&str>,
     timeout: std::time::Duration,
     congestion: Option<&str>,
+    tcp_fastopen: bool,
 ) -> io::Result<TcpStream> {
     let deadline = tokio::time::Instant::now() + timeout;
     let addrs = tokio::time::timeout_at(deadline, tokio::net::lookup_host(addr))
@@ -401,7 +430,15 @@ pub async fn tcp_connect_raw<A: tokio::net::ToSocketAddrs>(
             ));
             break;
         }
-        match tcp_connect_socket_addr(socket_addr, bind_interface, remaining, congestion).await {
+        match tcp_connect_socket_addr(
+            socket_addr,
+            bind_interface,
+            remaining,
+            congestion,
+            tcp_fastopen,
+        )
+        .await
+        {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),
         }
@@ -467,12 +504,17 @@ pub async fn connect_endpoint(
                 port,
                 resolved_addr,
             } => {
+                // Enable TCP Fast Open when RaptorLB writes immediately after connect
+                // (SOCKS5 greeting or TLS ClientHello). Skip for plain Shadowsocks so
+                // pooled SS pre-warming completes the 3-way handshake eagerly.
+                let use_tfo = !info.is_shadowsocks() || info.tls_connector.is_some();
                 let tcp = if let Some(sa) = resolved_addr {
                     tcp_connect_socket_addr(
                         *sa,
                         bind_interface,
                         timeout,
                         info.tcp_congestion.as_deref(),
+                        use_tfo,
                     )
                     .await?
                 } else {
@@ -481,6 +523,7 @@ pub async fn connect_endpoint(
                         bind_interface,
                         timeout,
                         info.tcp_congestion.as_deref(),
+                        use_tfo,
                     )
                     .await?
                 };

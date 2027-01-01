@@ -230,6 +230,7 @@ async fn connect_frps_transport(
         bind_interface,
         Duration::from_secs(10),
         None,
+        false,
     )
     .await
     .with_context(|| format!("connecting to frps server '{}'", server_cfg.endpoint))?;

@@ -41,13 +41,16 @@ pub(super) async fn run_shadowsocks_udp(
         Arc::new(shadowsocks::relay::udprelay::ProxySocket::bind(context, &ss_config).await?);
     tracing::info!(listen = %listen_addr, "Shadowsocks UDP inbound listener started");
 
-    use dashmap::DashMap;
+    use dashmap::{DashMap, DashSet};
     // Map from (ClientAddr, TargetAddr) -> UdpBackendSession
     let backend_map: Arc<DashMap<(SocketAddr, TargetAddr), Arc<crate::udp::UdpBackendSession>>> =
         Arc::new(DashMap::new());
+    // Track in-flight session dials so concurrent packets for a new destination
+    // do not spawn duplicate route_and_connect_udp tasks.
+    let connecting: Arc<DashSet<(SocketAddr, TargetAddr)>> = Arc::new(DashSet::new());
 
     const UDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-    let mut buf = vec![0u8; 65536];
+    let mut buf = crate::relay::PooledBuf::acquire();
     loop {
         let (len, client_addr, target_addr, _) = tokio::select! {
             biased;
@@ -83,64 +86,67 @@ pub(super) async fn run_shadowsocks_udp(
         }
 
         let key = (client_addr, target.clone());
-        let session = if let Some(session) = backend_map.get(&key) {
-            session.clone()
-        } else {
-            match crate::router::route_and_connect_udp(&pool, &target, route_idx).await {
-                Ok((session, _traffic)) => {
-                    let session = Arc::new(session);
-                    backend_map.insert(key.clone(), session.clone());
+        if let Some(session) = backend_map.get(&key) {
+            let session = session.clone();
+            let _ = session.send_to(&buf[..len], &target).await;
+            continue;
+        }
 
-                    let session_clone = session.clone();
-                    let inbound_clone = udp_listener.clone();
-                    let target_clone = target.clone();
-                    let map_clone = backend_map.clone();
-                    let key_clone = key.clone();
-                    let reader_cancel = cancel.clone();
+        // Dial new UDP backend sessions off the recv_from loop so slow DNS or
+        // SOCKS5 UDP handshakes never head-of-line block other UDP clients.
+        if !connecting.insert(key.clone()) {
+            continue;
+        }
 
-                    tokio::spawn(async move {
-                        let mut back_buf = vec![0u8; 65536];
-                        let ss_addr = match &target_clone {
-                            TargetAddr::Ip(sa) => {
-                                shadowsocks::relay::socks5::Address::SocketAddress(*sa)
-                            }
-                            TargetAddr::Domain(host, port) => {
-                                shadowsocks::relay::socks5::Address::DomainNameAddress(
-                                    host.clone(),
-                                    *port,
-                                )
-                            }
-                        };
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = reader_cancel.cancelled() => break,
-                                recv_res = tokio::time::timeout(
-                                    UDP_IDLE_TIMEOUT,
-                                    session_clone.recv_from(&mut back_buf),
-                                ) => match recv_res {
-                                    Ok(Ok((n, _))) => {
-                                        let _ = inbound_clone
-                                            .send_to(client_addr, &ss_addr, &back_buf[..n])
-                                            .await;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                        }
-                        map_clone.remove(&key_clone);
-                    });
+        let first_pkt = buf[..len].to_vec();
+        let pool_c = pool.clone();
+        let map_c = backend_map.clone();
+        let connecting_c = connecting.clone();
+        let inbound_c = udp_listener.clone();
+        let reader_cancel = cancel.clone();
 
-                    session
-                }
+        tokio::spawn(async move {
+            let dial_res = crate::router::route_and_connect_udp(&pool_c, &target, route_idx).await;
+            connecting_c.remove(&key);
+
+            let (session, _traffic) = match dial_res {
+                Ok(res) => res,
                 Err(e) => {
                     tracing::error!("Shadowsocks UDP route failed for {}: {}", target, e);
-                    continue;
+                    return;
+                }
+            };
+
+            let session = Arc::new(session);
+            map_c.insert(key.clone(), session.clone());
+            let _ = session.send_to(&first_pkt, &target).await;
+
+            let mut back_buf = crate::relay::PooledBuf::acquire();
+            let ss_addr = match &target {
+                TargetAddr::Ip(sa) => shadowsocks::relay::socks5::Address::SocketAddress(*sa),
+                TargetAddr::Domain(host, port) => {
+                    shadowsocks::relay::socks5::Address::DomainNameAddress(host.clone(), *port)
+                }
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    recv_res = tokio::time::timeout(
+                        UDP_IDLE_TIMEOUT,
+                        session.recv_from(&mut back_buf),
+                    ) => match recv_res {
+                        Ok(Ok((n, _))) => {
+                            let _ = inbound_c
+                                .send_to(client_addr, &ss_addr, &back_buf[..n])
+                                .await;
+                        }
+                        _ => break,
+                    }
                 }
             }
-        };
-
-        let _ = session.send_to(&buf[..len], &target).await;
+            map_c.remove(&key);
+        });
     }
 }
 

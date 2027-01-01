@@ -12,7 +12,7 @@ use crate::outbound::BackendStream;
 /// so that dynamic load balancing states are kept up-to-date with minimal latency
 /// and completely lock-free for the connection handling worker threads.
 pub async fn run_candidate_selector(pool: BackendPool, cancel: CancellationToken) {
-    let interval = Duration::from_secs(1);
+    let interval = Duration::from_millis(200);
     let mut ticker = tokio::time::interval(interval);
 
     // Skip the immediate tick so we tick 1s later

@@ -144,6 +144,9 @@ pub async fn route_and_connect(
     // Use route-specific candidates if a route is bound, otherwise global.
     let candidates = pool.get_route_candidates(route_idx);
     let unhealthy = &candidates.unhealthy;
+    // Single lock-free ArcSwap load shared across circuit check, pool checkout,
+    // traffic counter, backend name, and passive success recording.
+    let hot_paths = pool.hot_paths.load();
 
     let mut backend_stream: Option<crate::outbound::BackendStream> = None;
     let mut chosen_traffic: Option<Arc<crate::backend::TrafficCounters>> = None;
@@ -153,23 +156,37 @@ pub async fn route_and_connect(
 
     // First pass: try healthy backends whose passive circuit breaker is closed.
     for (index, _, info) in iter {
-        if pool.is_circuit_open(*index) {
-            tracing::debug!(backend = %info.name, "skipping backend with open passive circuit breaker");
-            continue;
+        let hp = hot_paths.get(*index);
+        if let Some(hp) = hp {
+            if !hp.force_healthy && hp.circuit.is_open() {
+                tracing::debug!(backend = %info.name, "skipping backend with open passive circuit breaker");
+                continue;
+            }
         }
-        // Lock-free cache lookup: yields both the pooled stream (if any) and the traffic Arc.
-        let pc = pool.get_pooled_connection(*index);
-        let (pool_stream, traffic) = match pc {
-            Some(pc) => (pc.stream, Some(pc.traffic)),
-            None => (None, None), // OOB — never happens
-        };
+
+        let pool_stream = hp.and_then(|hp| {
+            let s = hp.pool_rx.try_recv().ok();
+            if s.is_some() {
+                hp.refill_notify.notify_one();
+            }
+            s
+        });
+        let traffic_ref = hp.map(|hp| &hp.traffic);
 
         let mut try_fresh = true;
         let mut conn_res: std::io::Result<BackendStream> =
             Err(std::io::Error::new(std::io::ErrorKind::Other, "no pool"));
 
         if let Some(stream) = pool_stream {
-            let pooled_res =
+            // Fast path: Shadowsocks pooled connect is synchronous (0-RTT) — skip
+            // registering/cancelling a tokio::time::timeout timer wheel entry.
+            let pooled_res = if info.is_shadowsocks() {
+                let ss_cfg = info.ss_config.as_ref().unwrap();
+                let ss_ctx = info.ss_context.as_ref().unwrap().clone();
+                Ok(crate::outbound::ss_connect_pooled(
+                    stream, ss_cfg, ss_ctx, target,
+                ))
+            } else {
                 tokio::time::timeout(backend_timeout, info.connect_target_pooled(stream, target))
                     .await
                     .unwrap_or_else(|_| {
@@ -177,11 +194,12 @@ pub async fn route_and_connect(
                             std::io::ErrorKind::TimedOut,
                             "pooled connect timed out",
                         ))
-                    });
+                    })
+            };
             match pooled_res {
                 Ok(s) => {
                     tracing::debug!(backend = %info.name, "using pooled connection");
-                    if let Some(ref tc) = traffic {
+                    if let Some(tc) = traffic_ref {
                         tc.pool_hits.fetch_add(1, Ordering::Relaxed);
                     }
                     try_fresh = false;
@@ -193,14 +211,14 @@ pub async fn route_and_connect(
                         error = %e,
                         "pooled connection was stale, retrying with fresh connection"
                     );
-                    if let Some(ref tc) = traffic {
+                    if let Some(tc) = traffic_ref {
                         tc.pool_stale.fetch_add(1, Ordering::Relaxed);
                     }
                     // try_fresh remains true
                 }
             }
         } else if !info.is_direct() && info.pool_size > 0 {
-            if let Some(ref tc) = traffic {
+            if let Some(tc) = traffic_ref {
                 tc.pool_misses.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -222,10 +240,18 @@ pub async fn route_and_connect(
         match conn_res {
             Ok(stream) => {
                 tracing::debug!(backend = %info.name, target = %target, "connected through backend");
-                pool.record_connect_success(*index);
+                if let Some(hp) = hp {
+                    hp.circuit.passive_successes.fetch_add(1, Ordering::Relaxed);
+                    if hp.circuit.circuit_open_until_ms.load(Ordering::Relaxed) != 0 {
+                        hp.circuit.close();
+                        let mut status = hp.status.lock();
+                        status.circuit_open_until = None;
+                        status.circuit_trip_count = 0;
+                    }
+                    chosen_traffic = Some(Arc::clone(&hp.traffic));
+                    chosen_name = Some(Arc::clone(&hp.info_name));
+                }
                 backend_stream = Some(stream);
-                chosen_traffic = traffic;
-                chosen_name = Some(Arc::from(info.name.as_str()));
                 break;
             }
             Err(e) => {
@@ -245,9 +271,14 @@ pub async fn route_and_connect(
             if let Ok(stream) = result {
                 tracing::debug!(backend = %info.name, target = %target, "connected through unhealthy backend (fallback)");
                 pool.record_connect_success(*index);
+                if let Some(hp) = hot_paths.get(*index) {
+                    chosen_traffic = Some(Arc::clone(&hp.traffic));
+                    chosen_name = Some(Arc::clone(&hp.info_name));
+                } else {
+                    chosen_traffic = pool.get_traffic_counters(*index);
+                    chosen_name = Some(Arc::from(info.name.as_str()));
+                }
                 backend_stream = Some(stream);
-                chosen_traffic = pool.get_traffic_counters(*index);
-                chosen_name = Some(Arc::from(info.name.as_str()));
                 break;
             }
         }

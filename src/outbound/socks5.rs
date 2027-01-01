@@ -22,13 +22,65 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_IPV6: u8 = 0x04;
 
 /// Connect to a SOCKS5h backend and issue a CONNECT to `target`.
+///
+/// When the backend does not require authentication, pipelines the SOCKS5 greeting
+/// (`[0x05, 0x01, 0x00]`) and the `CONNECT` request in a single `write_all` call,
+/// eliminating 1 full RTT on every fresh connection.
 pub async fn socks5h_connect(
     backend: &BackendInfo,
     target: &TargetAddr,
     timeout: Duration,
     pool: Option<&crate::backend::BackendPool>,
 ) -> io::Result<BackendStream> {
-    let stream = crate::outbound::connect_endpoint(backend, timeout, pool).await?;
+    let mut stream = crate::outbound::connect_endpoint(backend, timeout, pool).await?;
+    if !backend.requires_auth() {
+        // Pipeline greeting (3 bytes) + CONNECT request into one write syscall (saves 1 RTT).
+        let mut req = [0u8; 3 + 262];
+        req[0] = SOCKS5_VERSION;
+        req[1] = 1;
+        req[2] = AUTH_NONE;
+        let conn_len = build_connect_request_buf(target, &mut req[3..])?;
+        stream.write_all(&req[..3 + conn_len]).await?;
+
+        // Read 2-byte method selection reply + CONNECT reply in coalesced reads
+        // without ever over-reading past the minimum 9-byte (2 + 7) reply boundary.
+        let mut buf = [0u8; 264];
+        let mut filled = 0usize;
+        while filled < 2 {
+            let n = stream.read(&mut buf[filled..9]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "early eof reading SOCKS5 method reply",
+                ));
+            }
+            filled += n;
+        }
+        if buf[0] != SOCKS5_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("backend returned SOCKS version {}, expected 5", buf[0]),
+            ));
+        }
+        match buf[1] {
+            AUTH_NONE => {}
+            0xFF => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "backend rejected all auth methods",
+                ));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("backend selected unsupported auth method: {:#x}", other),
+                ));
+            }
+        }
+        read_connect_reply_with_prefix(&mut stream, &buf[2..filled]).await?;
+        return Ok(stream);
+    }
+
     let stream = socks5h_authenticate(stream, backend).await?;
     socks5h_connect_target(stream, target).await
 }
@@ -116,41 +168,62 @@ where
     stream.write_all(&req[..req_len]).await?;
 
     // === Step 3: Read CONNECT response ===
-    let mut resp_header = [0u8; 4];
-    stream.read_exact(&mut resp_header).await?;
+    read_connect_reply_with_prefix(&mut stream, &[]).await?;
+    Ok(stream)
+}
 
-    if resp_header[0] != SOCKS5_VERSION {
+/// Read and validate an RFC 1928 CONNECT reply using coalesced stack reads
+/// (never over-reading past the reply boundary into application data).
+async fn read_connect_reply_with_prefix<S>(stream: &mut S, prefix: &[u8]) -> io::Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    // Minimum valid RFC 1928 reply is 7 bytes: VER(1) REP(1) RSV(1) ATYP(3) LEN(0) PORT(2).
+    // IPv4 reply is 10 bytes, IPv6 reply is 22 bytes, domain reply is 7 + domain_len bytes.
+    let mut buf = [0u8; 262];
+    let mut filled = prefix.len();
+    buf[..filled].copy_from_slice(prefix);
+
+    // Ensure we have at least the 4-byte header (reading up to 7 bytes in one syscall).
+    while filled < 4 {
+        let n = stream.read(&mut buf[filled..7]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "early eof reading SOCKS5 CONNECT reply header",
+            ));
+        }
+        filled += n;
+    }
+
+    if buf[0] != SOCKS5_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid SOCKS5 CONNECT response version",
         ));
     }
-    if resp_header[1] != 0x00 {
+    if buf[1] != 0x00 {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
-            format!(
-                "SOCKS5 CONNECT failed with reply code: {:#x}",
-                resp_header[1]
-            ),
+            format!("SOCKS5 CONNECT failed with reply code: {:#x}", buf[1]),
         ));
     }
 
-    // Skip the bind address
-    match resp_header[3] {
-        ATYP_IPV4 => {
-            let mut skip = [0u8; 4 + 2]; // IPv4 + port
-            stream.read_exact(&mut skip).await?;
-        }
-        ATYP_IPV6 => {
-            let mut skip = [0u8; 16 + 2]; // IPv6 + port
-            stream.read_exact(&mut skip).await?;
-        }
+    let total_len = match buf[3] {
+        ATYP_IPV4 => 10,
+        ATYP_IPV6 => 22,
         ATYP_DOMAIN => {
-            let mut len_buf = [0u8; 1];
-            stream.read_exact(&mut len_buf).await?;
-            let skip_len = len_buf[0] as usize + 2;
-            let mut skip = [0u8; 257]; // Max domain length is 255 + 2 bytes for port
-            stream.read_exact(&mut skip[..skip_len]).await?;
+            while filled < 5 {
+                let n = stream.read(&mut buf[filled..7]).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "early eof reading SOCKS5 CONNECT domain length",
+                    ));
+                }
+                filled += n;
+            }
+            4 + 1 + buf[4] as usize + 2
         }
         _ => {
             return Err(io::Error::new(
@@ -158,9 +231,12 @@ where
                 "unknown ATYP in CONNECT response",
             ));
         }
-    }
+    };
 
-    Ok(stream)
+    if filled < total_len {
+        stream.read_exact(&mut buf[filled..total_len]).await?;
+    }
+    Ok(())
 }
 
 /// Build a SOCKS5 CONNECT request packet into a pre-allocated stack buffer.

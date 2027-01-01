@@ -8,7 +8,7 @@ type FastBuildHasher = rustc_hash::FxBuildHasher;
 #[cfg(not(feature = "fast-hash"))]
 type FastBuildHasher = std::collections::hash_map::RandomState;
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub enum ClientId {
     Ip(std::net::IpAddr),
     Unix,
@@ -125,17 +125,21 @@ impl ClientStatsManager {
     }
 
     pub fn get_views(&self) -> Vec<ClientStatsView> {
-        let mut views: Vec<_> = self
+        // Snapshot (ClientId, Arc<ClientStats>) quickly so shard read locks are released
+        // before formatting IP strings and sorting.
+        let snapshot: Vec<(ClientId, Arc<ClientStats>)> = self
             .map
             .iter()
-            .map(|entry| {
-                let stats = entry.value();
-                ClientStatsView {
-                    ip: entry.key().to_string(),
-                    total_connections: stats.total_connections.load(Ordering::Relaxed),
-                    tx_bytes: stats.tx_bytes.load(Ordering::Relaxed),
-                    rx_bytes: stats.rx_bytes.load(Ordering::Relaxed),
-                }
+            .map(|entry| (*entry.key(), Arc::clone(entry.value())))
+            .collect();
+
+        let mut views: Vec<_> = snapshot
+            .into_iter()
+            .map(|(id, stats)| ClientStatsView {
+                ip: id.to_string(),
+                total_connections: stats.total_connections.load(Ordering::Relaxed),
+                tx_bytes: stats.tx_bytes.load(Ordering::Relaxed),
+                rx_bytes: stats.rx_bytes.load(Ordering::Relaxed),
             })
             .collect();
 
@@ -282,14 +286,17 @@ impl DomainStatsManager {
 }
 
 /// Live metadata and kill-switch token for an active relayed connection.
+///
+/// Stores lightweight `Copy` / `Arc<str>` / `TargetAddr` fields directly and defers
+/// `String` formatting and `Utc::now()` conversion until `list()` is called, keeping
+/// the per-connection datapath fast.
 pub struct ActiveConnection {
     pub id: u64,
-    pub client: String,
-    pub inbound: String,
+    pub client: ClientId,
+    pub inbound: Arc<str>,
     pub protocol: &'static str,
-    pub target: String,
+    pub target: crate::outbound::TargetAddr,
     pub backend: Arc<str>,
-    pub started_at: chrono::DateTime<chrono::Utc>,
     pub started_instant: std::time::Instant,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
@@ -348,10 +355,10 @@ impl ActiveConnectionManager {
 
     pub fn register(
         &self,
-        client: String,
-        inbound: String,
+        client: ClientId,
+        inbound: Arc<str>,
         protocol: &'static str,
-        target: String,
+        target: crate::outbound::TargetAddr,
         backend: Arc<str>,
     ) -> ActiveConnectionGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -362,7 +369,6 @@ impl ActiveConnectionManager {
             protocol,
             target,
             backend,
-            started_at: chrono::Utc::now(),
             started_instant: std::time::Instant::now(),
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
@@ -377,21 +383,28 @@ impl ActiveConnectionManager {
     }
 
     pub fn list(&self) -> Vec<ActiveConnectionView> {
-        let now = std::time::Instant::now();
-        let mut views: Vec<ActiveConnectionView> = self
-            .map
-            .iter()
-            .map(|entry| {
-                let c = entry.value();
+        // Snapshot Arc handles first so DashMap shard read locks are released
+        // before formatting Strings and sorting.
+        let snapshot: Vec<Arc<ActiveConnection>> =
+            self.map.iter().map(|entry| Arc::clone(entry.value())).collect();
+
+        let now_instant = std::time::Instant::now();
+        let now_utc = chrono::Utc::now();
+        let mut views: Vec<ActiveConnectionView> = snapshot
+            .into_iter()
+            .map(|c| {
+                let elapsed = now_instant.saturating_duration_since(c.started_instant);
+                let started_at = now_utc
+                    - chrono::Duration::from_std(elapsed).unwrap_or_else(|_| chrono::Duration::zero());
                 ActiveConnectionView {
                     id: c.id,
-                    client: c.client.clone(),
-                    inbound: c.inbound.clone(),
+                    client: c.client.to_string(),
+                    inbound: c.inbound.to_string(),
                     protocol: c.protocol,
-                    target: c.target.clone(),
+                    target: c.target.to_string(),
                     backend: c.backend.to_string(),
-                    started_at: c.started_at,
-                    duration_secs: now.duration_since(c.started_instant).as_secs(),
+                    started_at,
+                    duration_secs: elapsed.as_secs(),
                     bytes_up: c.bytes_up.load(Ordering::Relaxed),
                     bytes_down: c.bytes_down.load(Ordering::Relaxed),
                 }
@@ -402,8 +415,9 @@ impl ActiveConnectionManager {
     }
 
     pub fn kill(&self, id: u64) -> bool {
-        if let Some(entry) = self.map.get(&id) {
-            entry.value().cancel.cancel();
+        let token = self.map.get(&id).map(|entry| entry.value().cancel.clone());
+        if let Some(cancel) = token {
+            cancel.cancel();
             true
         } else {
             false
@@ -411,10 +425,14 @@ impl ActiveConnectionManager {
     }
 
     pub fn kill_all(&self) -> usize {
-        let mut count = 0;
-        for entry in self.map.iter() {
-            entry.value().cancel.cancel();
-            count += 1;
+        let tokens: Vec<tokio_util::sync::CancellationToken> = self
+            .map
+            .iter()
+            .map(|entry| entry.value().cancel.clone())
+            .collect();
+        let count = tokens.len();
+        for cancel in tokens {
+            cancel.cancel();
         }
         count
     }
