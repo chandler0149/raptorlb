@@ -960,6 +960,30 @@ impl Config {
             }
         }
 
+        // Validate cpu_affinity: control plane (ancillary_cores) and data plane (worker_cores)
+        // must use disjoint CPU sets when both are explicitly specified.
+        if let Some(ref affinity) = self.cpu_affinity {
+            if let (Some(workers), Some(ancillaries)) =
+                (&affinity.worker_cores, &affinity.ancillary_cores)
+            {
+                let worker_set: std::collections::HashSet<usize> =
+                    workers.iter().copied().collect();
+                let mut overlap: Vec<usize> = ancillaries
+                    .iter()
+                    .copied()
+                    .filter(|c| worker_set.contains(c))
+                    .collect();
+                overlap.sort_unstable();
+                overlap.dedup();
+                if !overlap.is_empty() {
+                    anyhow::bail!(
+                        "cpu_affinity.worker_cores and cpu_affinity.ancillary_cores must be disjoint; overlapping core(s): {:?}",
+                        overlap
+                    );
+                }
+            }
+        }
+
         // Validate inbound route bindings reference existing groups or backends.
         for item in &self.all_inbounds() {
             let route = match item {
@@ -1787,5 +1811,20 @@ backends:
                 .to_string()
                 .contains("check_target must not be empty")
         );
+    }
+
+    #[test]
+    fn test_cpu_affinity_rejects_overlapping_worker_and_ancillary_cores() {
+        let yaml = r#"
+backends:
+  - type: direct
+    name: "d1"
+cpu_affinity:
+  worker_cores: [0, 1]
+  ancillary_cores: [1, 2]
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("must be disjoint"), "unexpected error: {}", err);
     }
 }

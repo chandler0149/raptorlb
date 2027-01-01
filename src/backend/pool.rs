@@ -283,8 +283,12 @@ impl BackendPool {
                 db_path.as_deref(),
             )),
             ancillary_handle: ancillary_handle.clone(),
-            client_manager: crate::stats::ClientStatsManager::new(),
-            domain_manager: crate::stats::DomainStatsManager::new(),
+            client_manager: crate::stats::ClientStatsManager::with_ancillary_handle(Some(
+                ancillary_handle.clone(),
+            )),
+            domain_manager: crate::stats::DomainStatsManager::with_ancillary_handle(Some(
+                ancillary_handle.clone(),
+            )),
             conn_manager: crate::stats::ActiveConnectionManager::new(),
             db_path,
         };

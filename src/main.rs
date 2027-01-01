@@ -76,68 +76,84 @@ fn main() -> anyhow::Result<()> {
         std::sync::atomic::Ordering::Relaxed,
     );
 
-    // Extract CPU affinity configuration.
-    let mut worker_cores = None;
-    let mut ancillary_cores = None;
-    if let Some(ref affinity) = config.cpu_affinity {
-        worker_cores = affinity.worker_cores.clone();
-        ancillary_cores = affinity.ancillary_cores.clone();
-    }
+    // Extract and resolve disjoint CPU sets for data plane (`worker_cores`)
+    // and control plane (`ancillary_cores`).
+    let cfg_worker_cores = config
+        .cpu_affinity
+        .as_ref()
+        .and_then(|a| a.worker_cores.clone())
+        .filter(|v| !v.is_empty());
+    let cfg_ancillary_cores = config
+        .cpu_affinity
+        .as_ref()
+        .and_then(|a| a.ancillary_cores.clone())
+        .filter(|v| !v.is_empty());
+
+    let available_cores: Vec<usize> = core_affinity::get_core_ids()
+        .map(|ids| ids.into_iter().map(|c| c.id).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![0]);
+
+    let (worker_cores, ancillary_cores) =
+        resolve_cpu_sets(cfg_worker_cores, cfg_ancillary_cores, &available_cores);
+
+    // Pin the main thread to the control-plane CPU set BEFORE spawning any
+    // control-plane threads (tracing, fd-closer, ancillary tokio runtime,
+    // spawn_blocking pool, route_watcher) so they all inherit the control-plane
+    // CPU mask from the OS and never preempt data-plane worker cores.
+    let main_pinned = pin_current_thread_to_cpu_set(&ancillary_cores);
 
     // Initialize async (non-blocking) tracing with background thread pinned to ancillary core.
+    let ancillary_cores_opt = Some(ancillary_cores.clone());
     let _log_guard = if args.log_level.eq_ignore_ascii_case("off") {
         None
     } else {
-        Some(init_tracing(&args.log_level, &ancillary_cores))
+        Some(init_tracing(&args.log_level, &ancillary_cores_opt))
     };
 
     tracing::info!("RaptorLB starting...");
-    tracing::info!(backends = config.backends.len(), "configuration loaded");
+    tracing::info!(
+        data_plane_cores = ?worker_cores,
+        control_plane_cores = ?ancillary_cores,
+        main_thread_pinned = main_pinned,
+        backends = config.backends.len(),
+        "configuration loaded and CPU sets partitioned"
+    );
 
     #[cfg(unix)]
     maximize_fd_limit();
 
     // Launch the fd-closer thread before the worker runtime so it is ready
     // as soon as the first connection closes.  Pin it to the first ancillary
-    // core when one is configured so it stays off the forwarding cores.
-    let closer_core = ancillary_cores.as_ref().and_then(|v| v.first().copied());
+    // core so it stays strictly off the forwarding cores.
+    let closer_core = ancillary_cores.first().copied();
     crate::relay::init_deferred_dropper(closer_core);
 
-    // Builder for ancillary runtime.
+    // Builder for control-plane (ancillary) runtime.
     let mut ancillary_builder = tokio::runtime::Builder::new_multi_thread();
-    ancillary_builder.enable_all();
-    ancillary_builder.thread_name("raptorlb-ancillary");
-    if let Some(ref cores) = ancillary_cores {
-        if !cores.is_empty() {
-            let next_core_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let cores = cores.clone();
-            ancillary_builder.on_thread_start(move || {
-                let thread = std::thread::current();
-                let name = thread.name().unwrap_or("");
-                if name.starts_with("raptorlb-ancillary") {
-                    let idx = next_core_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Some(&core_num) = cores.get(idx % cores.len()) {
-                        if let Some(core_ids) = core_affinity::get_core_ids() {
-                            if let Some(core_id) = core_ids.into_iter().find(|c| c.id == core_num) {
-                                if core_affinity::set_for_current(core_id) {
-                                    tracing::info!(
-                                        "Bound tokio ancillary thread ({}) to CPU core {}",
-                                        name,
-                                        core_num
-                                    );
-                                } else {
-                                    tracing::warn!(
-                                        "Failed to bind tokio ancillary thread ({}) to CPU core {}",
-                                        name,
-                                        core_num
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
+    ancillary_builder
+        .enable_all()
+        .worker_threads(ancillary_cores.len().max(1))
+        .thread_name("raptorlb-ancillary");
+    {
+        let cores = ancillary_cores.clone();
+        ancillary_builder.on_thread_start(move || {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("");
+            if pin_current_thread_to_cpu_set(&cores) {
+                tracing::debug!(
+                    thread = name,
+                    control_plane_cores = ?cores,
+                    "Bound control-plane thread to control-plane CPU set"
+                );
+            } else {
+                tracing::warn!(
+                    thread = name,
+                    control_plane_cores = ?cores,
+                    "Failed to bind control-plane thread to control-plane CPU set"
+                );
+            }
+        });
     }
     let ancillary_runtime = ancillary_builder.build()?;
     let ancillary_handle = ancillary_runtime.handle().clone();
@@ -191,7 +207,7 @@ fn maximize_fd_limit() {
 async fn main_async(
     config: config::Config,
     args: Args,
-    worker_cores: Option<Vec<usize>>,
+    worker_cores: Vec<usize>,
     ancillary_handle: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     // Initialize route change monitoring.
@@ -288,14 +304,8 @@ async fn main_async(
         }));
     }
 
-    // Spawn independent OS threads for each worker core
-    let worker_cores = worker_cores.unwrap_or_else(|| {
-        if let Some(core_ids) = core_affinity::get_core_ids() {
-            core_ids.into_iter().map(|c| c.id).collect()
-        } else {
-            vec![0]
-        }
-    });
+    // Spawn independent OS threads for each data-plane worker core.
+    // (`worker_cores` is already resolved and disjoint from `ancillary_cores`.)
 
     // Pre-bind all UDS listeners so they can be cloned across multiple threads.
     // This allows the Linux kernel to natively load-balance incoming UDS
@@ -390,10 +400,18 @@ async fn main_async(
         let thread = std::thread::Builder::new()
             .name(format!("raptorlb-worker-{}", i))
             .spawn(move || {
-                if let Some(core_ids) = core_affinity::get_core_ids() {
-                    if let Some(core_id) = core_ids.into_iter().find(|c| c.id == core_num) {
-                        core_affinity::set_for_current(core_id);
-                    }
+                if pin_current_thread_to_cpu_set(&[core_num]) {
+                    tracing::info!(
+                        worker = i,
+                        core = core_num,
+                        "Bound data-plane worker thread to CPU core"
+                    );
+                } else {
+                    tracing::warn!(
+                        worker = i,
+                        core = core_num,
+                        "Failed to bind data-plane worker thread to CPU core"
+                    );
                 }
 
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -671,14 +689,7 @@ impl<W: std::io::Write> std::io::Write for AffinityWriter<W> {
         if !self.pinned.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(ref cores) = self.cores {
                 if !cores.is_empty() {
-                    if let Some(core_num) = cores.first() {
-                        if let Some(core_ids) = core_affinity::get_core_ids() {
-                            if let Some(core_id) = core_ids.into_iter().find(|c| c.id == *core_num)
-                            {
-                                let _ = core_affinity::set_for_current(core_id);
-                            }
-                        }
-                    }
+                    let _ = pin_current_thread_to_cpu_set(cores);
                 }
             }
             self.pinned
@@ -700,6 +711,134 @@ impl<W: std::io::Write> std::io::Write for AffinityWriter<W> {
 /// The returned [`WorkerGuard`] **must** be stored in a binding that lives for
 /// the entire duration of `main`; dropping it earlier shuts down the I/O
 /// thread and may lose buffered log lines.
+/// Pin the current OS thread to the given CPU set.
+///
+/// On Linux, sets the full `cpu_set_t` affinity mask via `sched_setaffinity` so
+/// control-plane threads can schedule across all control-plane cores while being
+/// strictly excluded from data-plane cores (and vice versa for 1:1 worker pinning).
+fn pin_current_thread_to_cpu_set(cores: &[usize]) -> bool {
+    if cores.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            let mut added = false;
+            for &core in cores {
+                if core < libc::CPU_SETSIZE as usize {
+                    libc::CPU_SET(core, &mut set);
+                    added = true;
+                }
+            }
+            if !added {
+                return false;
+            }
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(core_num) = cores.first() {
+            if let Some(core_ids) = core_affinity::get_core_ids() {
+                if let Some(core_id) = core_ids.into_iter().find(|c| c.id == *core_num) {
+                    return core_affinity::set_for_current(core_id);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Resolve disjoint `(worker_cores, ancillary_cores)` CPU sets from optional user config
+/// and the host's available logical CPU IDs.
+///
+/// On hosts with 2+ logical CPUs, data plane (`worker_cores`) and control plane
+/// (`ancillary_cores`) are guaranteed to receive disjoint CPU sets even when
+/// `cpu_affinity` is omitted or only partially configured.
+fn resolve_cpu_sets(
+    configured_workers: Option<Vec<usize>>,
+    configured_ancillary: Option<Vec<usize>>,
+    available_cores: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    fn dedup_preserve(input: Vec<usize>) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        input.into_iter().filter(|c| seen.insert(*c)).collect()
+    }
+
+    let avail = if available_cores.is_empty() {
+        vec![0]
+    } else {
+        dedup_preserve(available_cores.to_vec())
+    };
+
+    match (configured_workers, configured_ancillary) {
+        (Some(w), Some(a)) => {
+            let workers = dedup_preserve(w);
+            let worker_set: std::collections::HashSet<usize> = workers.iter().copied().collect();
+            let mut ancillary: Vec<usize> = dedup_preserve(a)
+                .into_iter()
+                .filter(|c| !worker_set.contains(c))
+                .collect();
+            if ancillary.is_empty() {
+                ancillary = avail
+                    .iter()
+                    .copied()
+                    .filter(|c| !worker_set.contains(c))
+                    .collect();
+            }
+            if ancillary.is_empty() {
+                ancillary.push(*workers.last().unwrap_or(&0));
+            }
+            (workers, ancillary)
+        }
+        (Some(w), None) => {
+            let mut workers = dedup_preserve(w);
+            let worker_set: std::collections::HashSet<usize> = workers.iter().copied().collect();
+            let mut ancillary: Vec<usize> = avail
+                .iter()
+                .copied()
+                .filter(|c| !worker_set.contains(c))
+                .collect();
+            if ancillary.is_empty() {
+                if workers.len() > 1 {
+                    ancillary.push(workers.pop().unwrap());
+                } else {
+                    ancillary.push(*workers.first().unwrap_or(&0));
+                }
+            }
+            (workers, ancillary)
+        }
+        (None, Some(a)) => {
+            let mut ancillary = dedup_preserve(a);
+            let anc_set: std::collections::HashSet<usize> = ancillary.iter().copied().collect();
+            let mut workers: Vec<usize> = avail
+                .iter()
+                .copied()
+                .filter(|c| !anc_set.contains(c))
+                .collect();
+            if workers.is_empty() {
+                if ancillary.len() > 1 {
+                    workers.push(ancillary.pop().unwrap());
+                } else {
+                    workers.push(*ancillary.first().unwrap_or(&0));
+                }
+            }
+            (workers, ancillary)
+        }
+        (None, None) => {
+            if avail.len() >= 2 {
+                let mut workers = avail;
+                let ctrl = workers.pop().unwrap();
+                (workers, vec![ctrl])
+            } else {
+                (avail.clone(), avail)
+            }
+        }
+    }
+}
+
 fn init_tracing(
     log_level: &str,
     ancillary_cores: &Option<Vec<usize>>,
@@ -721,4 +860,44 @@ fn init_tracing(
         .init();
 
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_cpu_sets;
+
+    #[test]
+    fn test_resolve_cpu_sets_disjoint_partitioning() {
+        let avail = vec![0, 1, 2, 3];
+
+        // 1. Default (neither configured): last core reserved for control plane
+        let (w, a) = resolve_cpu_sets(None, None, &avail);
+        assert_eq!(w, vec![0, 1, 2]);
+        assert_eq!(a, vec![3]);
+
+        // 2. Only worker_cores configured: remaining cores assigned to control plane
+        let (w, a) = resolve_cpu_sets(Some(vec![0, 1]), None, &avail);
+        assert_eq!(w, vec![0, 1]);
+        assert_eq!(a, vec![2, 3]);
+
+        // 3. Only ancillary_cores configured: remaining cores assigned to data plane
+        let (w, a) = resolve_cpu_sets(None, Some(vec![3]), &avail);
+        assert_eq!(w, vec![0, 1, 2]);
+        assert_eq!(a, vec![3]);
+
+        // 4. All cores given to worker_cores without ancillary_cores: reserves last core for control plane
+        let (w, a) = resolve_cpu_sets(Some(vec![0, 1, 2, 3]), None, &avail);
+        assert_eq!(w, vec![0, 1, 2]);
+        assert_eq!(a, vec![3]);
+
+        // 5. Both explicitly configured and disjoint
+        let (w, a) = resolve_cpu_sets(Some(vec![0, 2]), Some(vec![1, 3]), &avail);
+        assert_eq!(w, vec![0, 2]);
+        assert_eq!(a, vec![1, 3]);
+
+        // 6. Single-core host gracefully shares core 0
+        let (w, a) = resolve_cpu_sets(None, None, &[0]);
+        assert_eq!(w, vec![0]);
+        assert_eq!(a, vec![0]);
+    }
 }
